@@ -28,7 +28,10 @@ Horizon's third-party notices are reproduced in `THIRD_PARTY_NOTICES.md`.
 
 ### Local changes
 
-None yet.
+- 2026-11-30, `crates/horizon-guest-stack/src/lib.rs`: the test
+  `audited_guest_workers_use_the_stack_policy` skips the `horizon-client`
+  source files it audits when they are absent, since that crate is not
+  vendored. Its checks on the vendored `horizon-threads` files are unchanged.
 
 ## Not included
 

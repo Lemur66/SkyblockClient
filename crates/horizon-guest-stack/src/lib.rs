@@ -734,6 +734,10 @@ fn audited_guest_workers_use_the_stack_policy() {
         "crates/horizon-client/src/game/world/world_entry.rs",
         "crates/horizon-client/src/game/world/packs/mod.rs",
     ] {
+        // SkyblockClient: horizon-client is not vendored; audit only the files present.
+        if file.starts_with("crates/horizon-client/") && !root.join(file).exists() {
+            continue;
+        }
         let source = std::fs::read_to_string(root.join(file)).unwrap();
         let source = source.split("\n#[cfg(test)]").next().unwrap();
         assert!(
@@ -748,9 +752,12 @@ fn audited_guest_workers_use_the_stack_policy() {
             "{file}: route guest workers through horizon_guest_stack::builder"
         );
     }
-    let server =
+    let Ok(server) =
         std::fs::read_to_string(root.join("crates/horizon-client/src/game/world/integrated.rs"))
-            .unwrap();
+    else {
+        // SkyblockClient: horizon-client is not vendored.
+        return;
+    };
     // Production code only: a test may start its own server thread with the same policy.
     let server = server.split("\n#[cfg(test)]").next().unwrap();
     assert_eq!(
