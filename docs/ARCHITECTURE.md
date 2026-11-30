@@ -1,36 +1,55 @@
 # SkyblockClient architecture
 
-Goal: a from-scratch Minecraft Java client (own repo, not a fork) that presents
-Hypixel SkyBlock as its own game. Only the parts that must match vanilla for
-server compatibility are kept faithful; everything player-facing is original.
+Goal: a standalone client that presents Hypixel SkyBlock as its own game.
+Target: Minecraft: Java Edition **26.3, protocol 777**, the version Horizon
+implements. Hypixel has been moving SkyBlock to the newest Minecraft versions
+during 2026.
 
-## Faithful to vanilla (parity-critical)
-| Crate | Responsibility |
-|---|---|
-| `sb-protocol` | Wire format, packets, compression, encryption, state machine |
-| `sb-auth` (planned) | Microsoft/Xbox/Minecraft login, session join |
-| `sb-world` (planned) | Chunk/palette decoding, block & entity state |
-| `sb-physics` (planned) | Movement, collision, friction; tick-exact with vanilla |
+## Layers
 
-Parity is verified by recorded-trace tests: replay captured server packets
-and inputs, compare resulting positions against expected values.
+| Layer | Source | Notes |
+|---|---|---|
+| Protocol, encryption, compression, packets | Horizon (`horizon-protocol`) | Vendored; see `NOTICE.md` |
+| Core types, NBT, vanilla math | Horizon (`horizon-core`) | Vendored |
+| Chunks, blocks, world state | Horizon (`horizon-world`) | Vendored; used from milestone 3 |
+| Movement physics | Horizon (to vendor) | Must stay tick-exact with vanilla |
+| Microsoft login | Ours or Horizon's (to decide) | Device-code flow; we never see the password |
+| Renderer | **Ours** | wgpu, built for 240 FPS |
+| UI, HUD, menus, entities, audio, assets | **Ours** | Original art and sound only |
+| SkyBlock layer | **Ours** | Custom screens in place of chest menus |
 
-## Original (free to redesign)
-Renderer (wgpu), UI/menus, HUD, audio, assets, SkyBlock layer (custom menus
-replacing chest screens, item/skill/collection views).
+Vendored crates are kept as close to upstream as possible. Local changes are
+listed in `NOTICE.md`.
+
+## Performance target
+
+240 FPS aim, 165 FPS floor, in the busiest SkyBlock hub, on an i7-9700K
+(8 cores, no SMT) with an RTX 3090. That is a 4.2 ms frame budget (6.1 ms floor).
+
+- Network, game tick (20 Hz, interpolated) and rendering on separate threads.
+- Chunk meshing on worker threads; greedy meshing; compact vertices; large
+  shared buffers.
+- GPU-driven indirect draws with frustum and occlusion culling.
+- Instanced entity rendering.
+- No allocation in the frame loop.
+- A frame-time benchmark that replays a recorded busy-hub packet trace, run
+  on every renderer change.
 
 ## Hard rules
-- No automation hooks, scripting, macros, or AI control APIs. Ever.
-- No gameplay-advantage features (no X-ray, radar, auto-anything).
-- No Mojang/Hypixel assets or code copied in; all art/sound original.
-- Develop against local/offline servers. Hypixel contact is opt-in and with a
-  spare account; a short session without a ban is not proof of safety, since
-  anti-cheat bans can be delayed.
+
+- No automation, scripting, macros, bots, or AI-control APIs. Horizon's
+  `horizon-bots` and `horizon-mcp` are deliberately not vendored.
+- No gameplay-advantage features (X-ray, ESP, radar, auto-anything).
+- No Mojang or Hypixel code or assets.
+- Develop against local servers. Use a spare account on Hypixel; a short
+  session without a ban is not proof of safety, since bans can be delayed.
 
 ## Milestones
-0. Workspace + server list ping (done)
-1. Offline login, compression, basic play packets (done, mock-server tested)
-2. Microsoft auth + encryption
-3. Chunk decode + wgpu renderer
-4. Physics parity + trace tests
+
+0. Workspace (done)
+1. Horizon protocol vendored; status ping and offline join (done; join not yet
+   run against a real server)
+2. Microsoft login and online-mode join
+3. Chunk decoding and the first wgpu renderer, with the frame-time benchmark
+4. Physics vendored and wired to input
 5. SkyBlock UI layer

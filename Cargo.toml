@@ -1,7 +1,44 @@
 [workspace]
 resolver = "2"
-members = ["crates/sb-protocol", "crates/sb-client"]
+members = [
+    "crates/sb-client",
+    # Vendored from Horizon (https://github.com/horizon-rust/horizon), LGPL-3.0-or-later.
+    # See NOTICE.md. Kept close to upstream so fixes can be pulled in.
+    "crates/horizon-assets",
+    "crates/horizon-core",
+    "crates/horizon-guest-stack",
+    "crates/horizon-mod-runtime",
+    "crates/horizon-protocol",
+    "crates/horizon-threads",
+    "crates/horizon-world",
+]
 
 [workspace.package]
-edition = "2021"
-license = "MIT"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+rust-version = "1.95"
+
+[workspace.lints.clippy]
+too_many_arguments = "allow"
+type_complexity = "allow"
+needless_range_loop = "allow"
+large_enum_variant = "allow"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# Optimized but quick-to-link builds for iteration: cargo build --profile fast
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
