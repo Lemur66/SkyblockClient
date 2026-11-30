@@ -47,8 +47,9 @@ listed in `NOTICE.md`.
 ## Milestones
 
 0. Workspace (done)
-1. Horizon protocol vendored; status ping and offline join (done; join not yet
-   run against a real server)
+1. Horizon protocol vendored; status ping and offline join (done; verified
+   against the official 26.3 server: login, configuration, play, keep-alives,
+   chat, 0 decode errors over 30 s)
 2. Microsoft login and online-mode join
 3. Chunk decoding and the first wgpu renderer, with the frame-time benchmark
 4. Physics vendored and wired to input

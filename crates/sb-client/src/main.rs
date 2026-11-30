@@ -14,10 +14,26 @@ use horizon_protocol::{
     packets::{Empty, configuration as cfg, handshake, login, play},
     server_status,
     servers::parse_address,
+    text::{self, Language},
 };
 use std::time::{Duration, Instant};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
+
+/// Our own wording for the few translation keys we show so far. Minecraft's
+/// language files are Mojang assets and are not shipped.
+fn language() -> Language {
+    [
+        ("multiplayer.player.joined", "%s joined"),
+        ("multiplayer.player.left", "%s left"),
+        ("multiplayer.disconnect.not_whitelisted", "Not on this server's whitelist"),
+        ("multiplayer.disconnect.kicked", "Kicked by an operator"),
+        ("disconnect.timeout", "Timed out"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .collect()
+}
 
 fn main() -> Res<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -105,6 +121,7 @@ fn join_offline(address: &str, name: &str, seconds: u64) -> Res<()> {
 
     // Play: stay connected, answer keep-alives and pings, count packets.
     c.reader.set_read_timeout(Some(Duration::from_millis(500)))?;
+    let lang = language();
     let start = Instant::now();
     let (mut packets, mut errors) = (0u32, 0u32);
     while start.elapsed() < Duration::from_secs(seconds) {
@@ -123,9 +140,9 @@ fn join_offline(address: &str, name: &str, seconds: u64) -> Res<()> {
                 c.send(&play::Serverbound::KeepAlive(p).encode())?
             }
             Ok(play::Clientbound::Ping(p)) => c.send(&play::Serverbound::Pong(p).encode())?,
-            Ok(play::Clientbound::SystemChat(p)) if !p.overlay => println!("chat: {:?}", p.content),
+            Ok(play::Clientbound::SystemChat(p)) if !p.overlay => println!("chat: {}", text::plain(&p.content, &lang)),
             Ok(play::Clientbound::Disconnect(p)) => {
-                return Err(format!("disconnected: {:?}", p.reason).into());
+                return Err(format!("disconnected: {}", text::plain(&p.reason, &lang)).into());
             }
             Ok(_) => {}
             Err(_) => errors += 1,
