@@ -29,7 +29,7 @@ replacing chest screens, item/skill/collection views).
 
 ## Milestones
 0. Workspace + server list ping (done)
-1. Handshake/login (offline-mode), compression, play-state packet decode
+1. Offline login, compression, basic play packets (done, mock-server tested)
 2. Microsoft auth + encryption
 3. Chunk decode + wgpu renderer
 4. Physics parity + trace tests

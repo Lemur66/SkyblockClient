@@ -1,6 +1,8 @@
 //! Clean-room Minecraft: Java Edition wire protocol primitives.
 //! Written from the public protocol spec; contains no code from other clients.
 
+pub mod conn;
+
 use std::io::{self, Read, Write};
 
 /// Read a VarInt (max 5 bytes).
