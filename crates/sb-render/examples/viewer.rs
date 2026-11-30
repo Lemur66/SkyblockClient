@@ -2,6 +2,8 @@
 //!
 //!     cargo run --profile fast -p sb-render --example viewer -- <blocks.json> <trace>
 //!
+//! Without arguments it reads blocks.json and world.sbtrace next to itself.
+//!
 //! Click to capture the mouse, Esc to release it. WASD to move, Space up,
 //! Shift down, Ctrl faster. V toggles vsync. The title bar shows FPS, frame
 //! time and what was drawn.
@@ -272,13 +274,31 @@ impl App {
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() < 3 {
-        eprintln!("usage: viewer <blocks.json> <trace>");
-        std::process::exit(2);
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("error: {e}");
+        // Keep a double-clicked console window open long enough to read it.
+        eprintln!("press Enter to close");
+        let _ = std::io::stdin().read_line(&mut String::new());
+        std::process::exit(1);
     }
-    let scene = load(&args[1], &args[2])?;
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().collect();
+    // Without arguments, use blocks.json and world.sbtrace next to the program.
+    let (blocks, trace) = if args.len() >= 3 {
+        (args[1].clone(), args[2].clone())
+    } else {
+        let dir = std::env::current_exe()?.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+        let at = |f: &str| dir.join(f).to_string_lossy().into_owned();
+        (at("blocks.json"), at("world.sbtrace"))
+    };
+    println!("SkyblockClient viewer");
+    println!("  click the window to capture the mouse, Esc to release it");
+    println!("  WASD move, Space up, Shift down, hold Ctrl to go faster, V toggles vsync");
+    println!("  frame rate and frame times are shown in the title bar");
+    let scene = load(&blocks, &trace).map_err(|e| format!("loading {blocks} and {trace}: {e}"))?;
     let event_loop = EventLoop::new()?;
     let mut app = App {
         scene: Some(scene),
@@ -289,7 +309,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             pitch: 0.3,
             fov_y: 70f32.to_radians(),
             aspect: 16.0 / 9.0,
-            fog: 12.0 * 16.0,
+            fog: 15.5 * 16.0,
         },
         keys: HashSet::new(),
         grabbed: false,

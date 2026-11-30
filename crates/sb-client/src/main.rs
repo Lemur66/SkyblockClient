@@ -3,7 +3,7 @@
 //!     sb-client status <host[:port]>
 //!     sb-client join-offline <host[:port]> <name> [seconds]
 //!     sb-client join <host[:port]> [seconds]
-//!     sb-client world <host[:port]> <name> <blocks.json> [seconds] [--record file]
+//!     sb-client world <host[:port]> <name> <blocks.json> [seconds] [--record file] [--view-distance n]
 //!
 //! `world` joins offline, keeps a copy of the loaded world, and reports what
 //! it holds. `blocks.json` comes from the vanilla data generator
@@ -35,6 +35,11 @@ fn main() -> Res<()> {
             args.get(4).ok_or("missing blocks.json")?,
             seconds(5),
             args.iter().position(|a| a == "--record").and_then(|i| args.get(i + 1)).map(String::as_str),
+            args.iter()
+                .position(|a| a == "--view-distance")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(12),
         ),
         _ => {
             eprintln!(
@@ -61,27 +66,38 @@ fn join(address: &str, seconds: u64) -> Res<()> {
     play(address, &Identity::Online { endpoints: &endpoints, session: &session }, seconds)
 }
 
-fn connect(address: &str, who: &Identity) -> Res<(Connection, horizon_protocol::registry::Dynamic)> {
+fn connect(
+    address: &str,
+    who: &Identity,
+    view_distance: i8,
+) -> Res<(Connection, horizon_protocol::registry::Dynamic)> {
     let (host, port) = parse_address(address).ok_or("bad address")?;
     let mut c = Connection::connect(&host, port, Duration::from_secs(5))?;
     c.reader.set_read_timeout(Some(Duration::from_secs(30)))?;
     let name = login(&mut c, &host, port, who)?;
     println!("logged in as {name}");
-    let registries = configure(&mut c)?;
+    let registries = configure(&mut c, view_distance)?;
     println!("configuration done, entering play");
     Ok((c, registries))
 }
 
 fn play(address: &str, who: &Identity, seconds: u64) -> Res<()> {
-    let (mut c, registries) = connect(address, who)?;
+    let (mut c, registries) = connect(address, who, 12)?;
     stay(&mut c, &registries, None, None, seconds)?;
     Ok(())
 }
 
-fn world(address: &str, name: &str, blocks: &str, seconds: u64, record: Option<&str>) -> Res<()> {
+fn world(
+    address: &str,
+    name: &str,
+    blocks: &str,
+    seconds: u64,
+    record: Option<&str>,
+    view_distance: i8,
+) -> Res<()> {
     let table = BlockTable::from_blocks_json(&std::fs::read(blocks)?)?;
     println!("{} block states, {} bits", table.state_count(), table.global_bits());
-    let (mut c, registries) = connect(address, &Identity::Offline(name))?;
+    let (mut c, registries) = connect(address, &Identity::Offline(name), view_distance)?;
     let mut world: Option<World> = None;
     let mut trace = None;
     let recording = record.map(|_| &mut trace);

@@ -121,10 +121,12 @@ fn encrypt(c: &mut Connection, hello: &login::Hello, who: &Identity) -> Res<()> 
 }
 
 /// The configuration phase, up to Finish Configuration. Returns the
-/// registries the server synchronized.
-pub fn configure(c: &mut Connection) -> Res<Dynamic> {
+/// registries the server synchronized. `view_distance` is in chunks (2-32);
+/// the server sends the smaller of it and its own.
+pub fn configure(c: &mut Connection, view_distance: i8) -> Res<Dynamic> {
     let mut registries = Dynamic::default();
-    c.send(&cfg::Serverbound::ClientInformation(cfg::ClientInformation::new(8)).encode())?;
+    let info = cfg::ClientInformation::new(view_distance.clamp(2, 32));
+    c.send(&cfg::Serverbound::ClientInformation(info).encode())?;
     loop {
         let (id, payload) = c.recv()?;
         match cfg::Clientbound::decode(id, &payload)? {
