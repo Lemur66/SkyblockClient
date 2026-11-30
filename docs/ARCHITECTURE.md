@@ -13,7 +13,7 @@ during 2026.
 | Core types, NBT, vanilla math | Horizon (`horizon-core`) | Vendored |
 | Chunks, blocks, world state | Horizon (`horizon-world`) | Vendored; used from milestone 3 |
 | Movement physics | Horizon (to vendor) | Must stay tick-exact with vanilla |
-| Microsoft login | Ours or Horizon's (to decide) | Device-code flow; we never see the password |
+| Microsoft login, session join | `sb-auth`, adapted from Horizon's launcher | Device-code flow; we never see the password |
 | Renderer | **Ours** | wgpu, built for 240 FPS |
 | UI, HUD, menus, entities, audio, assets | **Ours** | Original art and sound only |
 | SkyBlock layer | **Ours** | Custom screens in place of chest menus |
@@ -50,7 +50,9 @@ listed in `NOTICE.md`.
 1. Horizon protocol vendored; status ping and offline join (done; verified
    against the official 26.3 server: login, configuration, play, keep-alives,
    chat, 0 decode errors over 30 s)
-2. Microsoft login and online-mode join
+2. Microsoft login and online-mode join (code done and tested against mocks
+   and the official server's encryption request; a real sign-in waits on a
+   Mojang-approved Azure app ID, see `docs/MICROSOFT_LOGIN.md`)
 3. Chunk decoding and the first wgpu renderer, with the frame-time benchmark
 4. Physics vendored and wired to input
 5. SkyBlock UI layer

@@ -7,3 +7,4 @@ rust-version.workspace = true
 
 [dependencies]
 horizon-protocol = { path = "../horizon-protocol" }
+sb-auth = { path = "../sb-auth" }

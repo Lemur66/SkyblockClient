@@ -24,6 +24,11 @@ upstream names so changes can be compared with and pulled from upstream. Any
 change made here to them is listed in this file's "Local changes" section and
 stays under the LGPL.
 
+`crates/sb-auth/src/lib.rs` is adapted from Horizon's `launcher/src/account.rs`
+(the Microsoft, Xbox Live and Minecraft services sign-in) and
+`crates/horizon-client-render/src/auth.rs` (the session join), under the same
+license.
+
 Horizon's third-party notices are reproduced in `THIRD_PARTY_NOTICES.md`.
 
 ### Local changes
