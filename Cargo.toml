@@ -3,6 +3,9 @@ resolver = "2"
 members = [
     "crates/sb-client",
     "crates/sb-auth",
+    "crates/sb-world",
+    "crates/sb-mesh",
+    "crates/sb-render",
     # Vendored from Horizon (https://github.com/horizon-rust/horizon), LGPL-3.0-or-later.
     # See NOTICE.md. Kept close to upstream so fixes can be pulled in.
     "crates/horizon-assets",

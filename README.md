@@ -24,6 +24,25 @@ cargo run --profile fast -p sb-client -- join 127.0.0.1 15
 `join` signs in with SkyblockClient's own Azure app, which works once Mojang
 approves it. Forks must register their own: see `docs/MICROSOFT_LOGIN.md`.
 
+### Viewer
+
+Fly around a recorded world with our renderer; the title bar shows FPS:
+
+```bash
+cargo run --profile fast -p sb-client -- world 127.0.0.1 Recorder blocks.json 40 --record terrain.sbtrace
+```
+
+```bash
+cargo run --profile fast -p sb-render --example viewer -- blocks.json terrain.sbtrace
+```
+
+`blocks.json` is `reports/blocks.json` from Mojang's data generator, run on
+the official 26.3 server jar:
+
+```bash
+java -DbundlerMainClass=net.minecraft.data.Main -jar server.jar --reports --output generated
+```
+
 Run tests with an optimized profile:
 
 ```bash

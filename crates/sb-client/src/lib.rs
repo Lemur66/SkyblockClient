@@ -5,9 +5,11 @@ use horizon_protocol::{
     connection::Connection,
     crypto,
     packets::{Empty, configuration as cfg, handshake, login, play},
+    registry::{Dynamic, ceil_log2},
     rsa::RsaPublicKey,
     text::{self, Language},
 };
+use sb_world::{BlockTable, World};
 use std::time::{Duration, Instant};
 
 pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
@@ -118,8 +120,10 @@ fn encrypt(c: &mut Connection, hello: &login::Hello, who: &Identity) -> Res<()> 
     Ok(())
 }
 
-/// The configuration phase, up to Finish Configuration.
-pub fn configure(c: &mut Connection) -> Res<()> {
+/// The configuration phase, up to Finish Configuration. Returns the
+/// registries the server synchronized.
+pub fn configure(c: &mut Connection) -> Res<Dynamic> {
+    let mut registries = Dynamic::default();
     c.send(&cfg::Serverbound::ClientInformation(cfg::ClientInformation::new(8)).encode())?;
     loop {
         let (id, payload) = c.recv()?;
@@ -127,6 +131,7 @@ pub fn configure(c: &mut Connection) -> Res<()> {
             cfg::Clientbound::SelectKnownPacks(_) => c.send(
                 &cfg::Serverbound::SelectKnownPacks(cfg::SelectKnownPacks { packs: vec![] }).encode(),
             )?,
+            cfg::Clientbound::RegistryData(p) => registries.add(p),
             cfg::Clientbound::KeepAlive(p) => c.send(&cfg::Serverbound::KeepAlive(p).encode())?,
             cfg::Clientbound::Ping(p) => c.send(&cfg::Serverbound::Pong(p).encode())?,
             cfg::Clientbound::CodeOfConduct(_) => {
@@ -134,7 +139,7 @@ pub fn configure(c: &mut Connection) -> Res<()> {
             }
             cfg::Clientbound::FinishConfiguration(_) => {
                 c.send(&cfg::Serverbound::FinishConfiguration(Empty).encode())?;
-                return Ok(());
+                return Ok(registries);
             }
             cfg::Clientbound::Disconnect(p) => {
                 return Err(format!("disconnected: {}", text::plain(&p.reason, &language())).into());
@@ -144,37 +149,100 @@ pub fn configure(c: &mut Connection) -> Res<()> {
     }
 }
 
-/// Stay in play for `seconds`, answering keep-alives and pings and printing
-/// chat. Sends no movement or other input.
-pub fn stay(c: &mut Connection, seconds: u64) -> Res<()> {
+/// What a play session saw.
+#[derive(Debug, Default)]
+pub struct PlayStats {
+    pub packets: u32,
+    pub decode_errors: u32,
+    pub chunks: u32,
+}
+
+/// Stay in play for `seconds`, answering keep-alives and pings, printing
+/// chat, and keeping `world` up to date when one is given. Sends no movement
+/// or other input.
+pub fn stay(
+    c: &mut Connection,
+    registries: &Dynamic,
+    mut world: Option<(&BlockTable, &mut Option<World>)>,
+    mut record: Option<&mut Option<sb_world::trace::Trace>>,
+    seconds: u64,
+) -> Res<PlayStats> {
     let lang = language();
+    let biome_bits = ceil_log2(registries.len("minecraft:worldgen/biome"));
+    let new_level = |world: &mut Option<(&BlockTable, &mut Option<World>)>, dimension_type: i32| {
+        if let Some((table, w)) = world {
+            let d = registries.dimension(dimension_type);
+            **w = Some(World::new(d.min_y, d.height, table.global_bits(), biome_bits));
+        }
+    };
     c.reader.set_read_timeout(Some(Duration::from_millis(500)))?;
     let start = Instant::now();
-    let (mut packets, mut errors) = (0u32, 0u32);
+    let mut stats = PlayStats::default();
     while start.elapsed() < Duration::from_secs(seconds) {
         let (id, payload) = match c.recv() {
             Ok(p) => p,
             Err(e) if e.is_timed_out() => continue,
             Err(e) => return Err(e.into()),
         };
-        packets += 1;
-        match play::Clientbound::decode(id, &payload) {
-            Ok(play::Clientbound::Login(p)) => {
+        stats.packets += 1;
+        if let Some(Some(trace)) = record.as_deref_mut() {
+            trace.push(start.elapsed().as_millis() as u32, id, &payload);
+        }
+        let packet = match play::Clientbound::decode(id, &payload) {
+            Ok(p) => p,
+            Err(_) => {
+                stats.decode_errors += 1;
+                continue;
+            }
+        };
+        match &packet {
+            play::Clientbound::Login(p) => {
                 println!("joined {} as entity {}", p.spawn.dimension, p.player_id);
+                new_level(&mut world, p.spawn.dimension_type);
+                if let Some(slot) = record.as_deref_mut()
+                    && slot.is_none()
+                {
+                    let d = registries.dimension(p.spawn.dimension_type);
+                    let global_bits = world.as_ref().map_or(16, |(t, _)| t.global_bits());
+                    *slot = Some(sb_world::trace::Trace::new(sb_world::trace::Header {
+                        min_y: d.min_y,
+                        height: d.height,
+                        global_bits,
+                        biome_bits,
+                        note: format!("{}", p.spawn.dimension),
+                    }));
+                }
                 c.send(&play::Serverbound::PlayerLoaded(Empty).encode())?;
             }
-            Ok(play::Clientbound::KeepAlive(p)) => c.send(&play::Serverbound::KeepAlive(p).encode())?,
-            Ok(play::Clientbound::Ping(p)) => c.send(&play::Serverbound::Pong(p).encode())?,
-            Ok(play::Clientbound::SystemChat(p)) if !p.overlay => {
+            play::Clientbound::Respawn(p) => new_level(&mut world, p.spawn.dimension_type),
+            play::Clientbound::KeepAlive(p) => {
+                c.send(&play::Serverbound::KeepAlive(cfg::KeepAlive { id: p.id }).encode())?
+            }
+            play::Clientbound::Ping(p) => {
+                c.send(&play::Serverbound::Pong(cfg::Ping { id: p.id }).encode())?
+            }
+            // The server waits for this before sending the next batch. 64 is
+            // vanilla's ceiling, and what Horizon sends.
+            play::Clientbound::ChunkBatchFinished(_) => c.send(
+                &play::Serverbound::ChunkBatchReceived(play::ChunkBatchReceived { chunks_per_tick: 64.0 })
+                    .encode(),
+            )?,
+            play::Clientbound::LevelChunkWithLight(_) => stats.chunks += 1,
+            play::Clientbound::SystemChat(p) if !p.overlay => {
                 println!("chat: {}", text::plain(&p.content, &lang))
             }
-            Ok(play::Clientbound::Disconnect(p)) => {
+            play::Clientbound::Disconnect(p) => {
                 return Err(format!("disconnected: {}", text::plain(&p.reason, &lang)).into());
             }
-            Ok(_) => {}
-            Err(_) => errors += 1,
+            _ => {}
+        }
+        if let Some((_, Some(w))) = &mut world {
+            w.apply(&packet)?;
         }
     }
-    println!("stayed connected {seconds}s: {packets} packets, {errors} decode errors");
-    Ok(())
+    println!(
+        "stayed connected {seconds}s: {} packets, {} chunks, {} decode errors",
+        stats.packets, stats.chunks, stats.decode_errors
+    );
+    Ok(stats)
 }

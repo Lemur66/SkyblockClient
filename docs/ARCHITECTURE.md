@@ -11,10 +11,12 @@ during 2026.
 |---|---|---|
 | Protocol, encryption, compression, packets | Horizon (`horizon-protocol`) | Vendored; see `NOTICE.md` |
 | Core types, NBT, vanilla math | Horizon (`horizon-core`) | Vendored |
-| Chunks, blocks, world state | Horizon (`horizon-world`) | Vendored; used from milestone 3 |
+| Chunk wire format | Horizon (`horizon-protocol::chunk`) | Vendored |
+| World state, block table, traces | **Ours** (`sb-world`) | Compact section storage; record/replay sessions |
+| Meshing | **Ours** (`sb-mesh`) | Greedy, 8-byte quads, multi-threaded |
 | Movement physics | Horizon (to vendor) | Must stay tick-exact with vanilla |
 | Microsoft login, session join | `sb-auth`, adapted from Horizon's launcher | Device-code flow; we never see the password |
-| Renderer | **Ours** | wgpu, built for 240 FPS |
+| Renderer | **Ours** (`sb-render`) | wgpu; vertex pulling, one multi-draw per frame |
 | UI, HUD, menus, entities, audio, assets | **Ours** | Original art and sound only |
 | SkyBlock layer | **Ours** | Custom screens in place of chest menus |
 
@@ -35,6 +37,22 @@ listed in `NOTICE.md`.
 - A frame-time benchmark that replays a recorded busy-hub packet trace, run
   on every renderer change.
 
+## Block data
+
+Block-state names and properties come from Mojang's data generator
+(`reports/blocks.json`), produced on the player's machine from their own
+copy of the game. It is never committed or shipped.
+
+## Measured so far (this container, 4 cores, software GPU)
+
+- Meshing: 39.6 us per section on one thread; a 329-column area (7,896
+  sections) in 84 ms on 4 threads. Greedy merging cuts quads 2.4x.
+- Upload: 664k quads = 5 MiB of GPU memory.
+- Culling: about 40% of sections and 25-30% of quads drawn for a typical view,
+  in one `multi_draw_indirect` call.
+
+Frame rates must be measured on real hardware: run the viewer.
+
 ## Hard rules
 
 - No automation, scripting, macros, bots, or AI-control APIs. Horizon's
@@ -54,5 +72,8 @@ listed in `NOTICE.md`.
    and the official server's encryption request; a real sign-in waits on a
    Mojang-approved Azure app ID, see `docs/MICROSOFT_LOGIN.md`)
 3. Chunk decoding and the first wgpu renderer, with the frame-time benchmark
+   (in progress: world state, greedy mesher, renderer and a fly-around viewer
+   done; next: block textures/our art, transparency, the live client window,
+   and a busy-hub trace for the benchmark)
 4. Physics vendored and wired to input
 5. SkyBlock UI layer

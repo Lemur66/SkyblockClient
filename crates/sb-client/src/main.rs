@@ -3,6 +3,11 @@
 //!     sb-client status <host[:port]>
 //!     sb-client join-offline <host[:port]> <name> [seconds]
 //!     sb-client join <host[:port]> [seconds]
+//!     sb-client world <host[:port]> <name> <blocks.json> [seconds] [--record file]
+//!
+//! `world` joins offline, keeps a copy of the loaded world, and reports what
+//! it holds. `blocks.json` comes from the vanilla data generator
+//! (`reports/blocks.json`), produced from your own copy of the game.
 //!
 //! `join` signs in with a Microsoft account (device code: you enter a code on
 //! Microsoft's own page). It uses SkyblockClient's Azure app, which Mojang must
@@ -11,6 +16,7 @@
 
 use horizon_protocol::{PROTOCOL_VERSION, connection::Connection, server_status, servers::parse_address};
 use sb_client::{Identity, Res, configure, login, stay};
+use sb_world::{BlockTable, World};
 use std::time::Duration;
 
 fn main() -> Res<()> {
@@ -23,9 +29,16 @@ fn main() -> Res<()> {
             play(args.get(2).ok_or("missing address")?, &Identity::Offline(name), seconds(4))
         }
         Some("join") => join(args.get(2).ok_or("missing address")?, seconds(3)),
+        Some("world") => world(
+            args.get(2).ok_or("missing address")?,
+            args.get(3).ok_or("missing name")?,
+            args.get(4).ok_or("missing blocks.json")?,
+            seconds(5),
+            args.iter().position(|a| a == "--record").and_then(|i| args.get(i + 1)).map(String::as_str),
+        ),
         _ => {
             eprintln!(
-                "usage: sb-client status <addr> | join-offline <addr> <name> [seconds] | join <addr> [seconds]"
+                "usage: sb-client status <addr> | join-offline <addr> <name> [seconds] | join <addr> [seconds] | world <addr> <name> <blocks.json> [seconds]"
             );
             std::process::exit(2);
         }
@@ -48,13 +61,57 @@ fn join(address: &str, seconds: u64) -> Res<()> {
     play(address, &Identity::Online { endpoints: &endpoints, session: &session }, seconds)
 }
 
-fn play(address: &str, who: &Identity, seconds: u64) -> Res<()> {
+fn connect(address: &str, who: &Identity) -> Res<(Connection, horizon_protocol::registry::Dynamic)> {
     let (host, port) = parse_address(address).ok_or("bad address")?;
     let mut c = Connection::connect(&host, port, Duration::from_secs(5))?;
     c.reader.set_read_timeout(Some(Duration::from_secs(30)))?;
     let name = login(&mut c, &host, port, who)?;
     println!("logged in as {name}");
-    configure(&mut c)?;
+    let registries = configure(&mut c)?;
     println!("configuration done, entering play");
-    stay(&mut c, seconds)
+    Ok((c, registries))
+}
+
+fn play(address: &str, who: &Identity, seconds: u64) -> Res<()> {
+    let (mut c, registries) = connect(address, who)?;
+    stay(&mut c, &registries, None, None, seconds)?;
+    Ok(())
+}
+
+fn world(address: &str, name: &str, blocks: &str, seconds: u64, record: Option<&str>) -> Res<()> {
+    let table = BlockTable::from_blocks_json(&std::fs::read(blocks)?)?;
+    println!("{} block states, {} bits", table.state_count(), table.global_bits());
+    let (mut c, registries) = connect(address, &Identity::Offline(name))?;
+    let mut world: Option<World> = None;
+    let mut trace = None;
+    let recording = record.map(|_| &mut trace);
+    stay(&mut c, &registries, Some((&table, &mut world)), recording, seconds)?;
+    if let (Some(path), Some(trace)) = (record, &trace) {
+        let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
+        trace.write(&mut file)?;
+        println!("recorded {} packets to {path}", trace.packets.len());
+    }
+    let w = world.ok_or("the server never sent a login")?;
+    let sections: usize = w.columns().map(|(_, col)| col.sections.len()).sum();
+    let uniform = w
+        .columns()
+        .flat_map(|(_, col)| col.sections.iter())
+        .filter(|s| matches!(s, sb_world::Blocks::Uniform(_)))
+        .count();
+    println!(
+        "world: {} columns, {sections} sections ({uniform} uniform), {} KiB of block storage, y from {}",
+        w.column_count(),
+        w.heap_bytes() / 1024,
+        w.min_y
+    );
+    // The column under the origin, bottom up, until air.
+    let mut y = w.min_y;
+    while let Some(s) = w.block(0, y, 0) {
+        if table.is_air(s) {
+            break;
+        }
+        println!("  (0, {y}, 0): {}", table.name(s).unwrap_or("?"));
+        y += 1;
+    }
+    Ok(())
 }
