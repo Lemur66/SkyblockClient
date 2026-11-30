@@ -11,8 +11,9 @@
 //!
 //! Tokens are kept in memory only and never logged, printed or written.
 //!
-//! The Azure app (client ID) comes from `SKYBLOCK_MSA_CLIENT_ID`. Mojang must
-//! approve a new app before the Minecraft services accept its tokens.
+//! The Azure app (client ID) is [`DEFAULT_CLIENT_ID`], or `SKYBLOCK_MSA_CLIENT_ID`
+//! to override it. Mojang must approve an app before the Minecraft services
+//! accept its tokens.
 
 use serde_json::{Value, json};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -21,12 +22,19 @@ const SCOPE: &str = "XboxLive.signin offline_access";
 pub const CLIENT_ID_VAR: &str = "SKYBLOCK_MSA_CLIENT_ID";
 pub const DEFAULT_DISCOVERY: &str = "https://discovery.minecraftservices.com/minecraft/client";
 
-/// The configured Azure app, if any.
-pub fn client_id() -> Option<String> {
+/// SkyblockClient's own Azure app registration ("HySkyblockClient", personal
+/// Microsoft accounts). Client IDs are public identifiers, not secrets. Forks
+/// must register their own app instead of using this one.
+pub const DEFAULT_CLIENT_ID: &str = "da29f4de-63ea-4243-9acd-84358a6a8563";
+
+/// The Azure app to sign in with: `SKYBLOCK_MSA_CLIENT_ID` if set and not
+/// empty, else [`DEFAULT_CLIENT_ID`].
+pub fn client_id() -> String {
     std::env::var(CLIENT_ID_VAR)
         .ok()
         .map(|id| id.trim().to_owned())
         .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_owned())
 }
 
 /// Where requests go: the real services, or a mock in tests.

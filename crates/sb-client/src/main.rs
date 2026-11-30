@@ -5,8 +5,8 @@
 //!     sb-client join <host[:port]> [seconds]
 //!
 //! `join` signs in with a Microsoft account (device code: you enter a code on
-//! Microsoft's own page) and needs an Azure app ID approved by Mojang in
-//! SKYBLOCK_MSA_CLIENT_ID. The client sends no movement or input yet: it
+//! Microsoft's own page). It uses SkyblockClient's Azure app, which Mojang must
+//! approve before sign-in succeeds; SKYBLOCK_MSA_CLIENT_ID overrides it. The client sends no movement or input yet: it
 //! only stays connected.
 
 use horizon_protocol::{PROTOCOL_VERSION, connection::Connection, server_status, servers::parse_address};
@@ -39,9 +39,7 @@ fn status(address: &str) -> Res<()> {
 }
 
 fn join(address: &str, seconds: u64) -> Res<()> {
-    let client_id = sb_auth::client_id().ok_or_else(|| {
-        format!("set {} to your Azure app's client ID (Mojang must approve it)", sb_auth::CLIENT_ID_VAR)
-    })?;
+    let client_id = sb_auth::client_id();
     let endpoints = sb_auth::Endpoints::live();
     let session = sb_auth::sign_in(&endpoints, &client_id, |code| {
         println!("To sign in, open {} and enter the code {}", code.verification_uri, code.user_code);

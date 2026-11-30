@@ -34,6 +34,10 @@ hand and adds approved apps to an allow list. No review time is published.
 
 ## 3. Use it
 
+SkyblockClient's own app (`HySkyblockClient`, client ID
+`da29f4de-63ea-4243-9acd-84358a6a8563`) is built in. A fork must register its
+own app and set it at run time:
+
 ```bash
 export SKYBLOCK_MSA_CLIENT_ID=<your client ID>
 ```

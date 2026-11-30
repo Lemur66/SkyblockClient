@@ -18,10 +18,11 @@ cargo run --profile fast -p sb-client -- join-offline 127.0.0.1 SkyblockDev 15
 ```
 
 ```bash
-SKYBLOCK_MSA_CLIENT_ID=<your approved app ID> cargo run --profile fast -p sb-client -- join 127.0.0.1 15
+cargo run --profile fast -p sb-client -- join 127.0.0.1 15
 ```
 
-`join` needs an Azure app approved by Mojang: see `docs/MICROSOFT_LOGIN.md`.
+`join` signs in with SkyblockClient's own Azure app, which works once Mojang
+approves it. Forks must register their own: see `docs/MICROSOFT_LOGIN.md`.
 
 Run tests with an optimized profile:
 
