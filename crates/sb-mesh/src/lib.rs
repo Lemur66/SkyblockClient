@@ -191,6 +191,19 @@ impl Mesher {
         }
     }
 
+    /// The gathered section as a standalone buffer, to mesh on another
+    /// thread with [`Mesher::mesh_from`]. `None` when there is nothing to draw.
+    pub fn snapshot(&self) -> Option<Box<[StateId; PADDED]>> {
+        (!self.empty).then(|| self.states.clone())
+    }
+
+    /// Mesh a buffer made by [`Mesher::snapshot`].
+    pub fn mesh_from(&mut self, states: &[StateId; PADDED], shapes: &Shapes, out: &mut Vec<Quad>) {
+        self.states.copy_from_slice(states);
+        self.empty = false;
+        self.mesh(shapes, out);
+    }
+
     /// Fill the padded buffer directly (tests). `f(x, y, z)` with each of
     /// x, y, z in -1..=16.
     pub fn gather_with(&mut self, f: impl Fn(i32, i32, i32) -> StateId) {

@@ -2247,6 +2247,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "sb-game"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "horizon-protocol",
+ "pollster",
+ "sb-auth",
+ "sb-client",
+ "sb-mesh",
+ "sb-physics",
+ "sb-render",
+ "sb-world",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
 name = "sb-mesh"
 version = "0.1.0"
 dependencies = [

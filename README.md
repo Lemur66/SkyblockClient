@@ -24,6 +24,19 @@ cargo run --profile fast -p sb-client -- join 127.0.0.1 15
 `join` signs in with SkyblockClient's own Azure app, which works once Mojang
 approves it. Forks must register their own: see `docs/MICROSOFT_LOGIN.md`.
 
+### Game window
+
+Join a server and play with SkyblockClient's renderer and physics:
+
+```bash
+cargo run --profile fast -p sb-game -- 127.0.0.1 --offline Tester --data <folder with blocks.json and block_facts.json>
+```
+
+Without `--offline` it signs in with a Microsoft account. Click the window
+to capture the mouse; WASD, Space, Shift (sneak), Ctrl (sprint). Chunks you
+have seen are remembered in `cache/` and stay visible. See
+`docs/BLOCK_DATA.md` for making the two data files.
+
 ### Viewer
 
 Fly around a recorded world with our renderer; the title bar shows FPS:

@@ -78,4 +78,8 @@ Frame rates must be measured on real hardware: run the viewer.
    and a busy-hub trace for the benchmark)
 4. Physics and movement packets (dry land done: tested against the official
    server with allow-flight off — falls, walks, lands, no corrections)
-5. SkyBlock UI layer
+5. Live game window (done: `sb-game`; network thread with the 20 Hz tick,
+   mesh workers, render thread interpolating between ticks; tested against
+   the official server: join, fall, sprint-walk, turn, collide, with the
+   server's position and rotation matching the client's)
+6. Block look (partial shapes, transparency), entities, SkyBlock UI

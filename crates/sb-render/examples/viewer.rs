@@ -197,7 +197,7 @@ impl ApplicationHandler for App {
     fn device_event(&mut self, _: &ActiveEventLoop, _: winit::event::DeviceId, event: DeviceEvent) {
         if let (DeviceEvent::MouseMotion { delta }, true) = (event, self.grabbed) {
             let sensitivity = 0.0025;
-            self.camera.yaw -= delta.0 as f32 * sensitivity;
+            self.camera.yaw += delta.0 as f32 * sensitivity;
             self.camera.pitch = (self.camera.pitch + delta.1 as f32 * sensitivity).clamp(-1.55, 1.55);
         }
     }

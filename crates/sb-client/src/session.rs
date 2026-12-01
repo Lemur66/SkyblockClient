@@ -42,6 +42,10 @@ pub struct Session<'a> {
     sender: PositionSender,
     loaded_sent: bool,
     dimension: String,
+    /// Bumped on every new level (login, respawn, dimension change).
+    pub level: u32,
+    /// Bumped on every server teleport (it also sets the look).
+    pub teleports: u32,
     biome_bits: u8,
     start: Instant,
     lang: Language,
@@ -65,6 +69,8 @@ impl<'a> Session<'a> {
             sender: PositionSender::default(),
             loaded_sent: false,
             dimension: String::new(),
+            level: 0,
+            teleports: 0,
             biome_bits,
             start: Instant::now(),
             lang: language(),
@@ -75,6 +81,7 @@ impl<'a> Session<'a> {
     /// remembered chunks, start an empty world, load this one's from disk.
     fn new_level(&mut self, dimension_type: i32, dimension: &str) -> Res<()> {
         self.dimension = dimension.to_owned();
+        self.level += 1;
         let Some((table, _)) = self.blocks else { return Ok(()) };
         if let (Some(old), Some(s)) = (self.world.as_mut(), self.store.as_ref()) {
             s.save(old)?;
@@ -158,6 +165,7 @@ impl<'a> Session<'a> {
                     pick(rel::DELTA_Z, v.z, p.delta[2]),
                 );
                 let at = player.position;
+                self.teleports += 1;
                 c.send(
                     &play::Serverbound::AcceptTeleportation(play::AcceptTeleportation {
                         id: p.teleport,
