@@ -14,7 +14,7 @@
 use glam::{DVec3, IVec3};
 use horizon_protocol::connection::Connection;
 use sb_client::{Identity, Session, configure, login};
-use sb_mesh::{Mesher, Quad, Shapes};
+use sb_mesh::{Mesher, SectionMesh, Shapes};
 use sb_physics::{BlockFacts, Keys};
 use sb_render::{Camera, FrameStats, Renderer, palette, wanted_features, wanted_limits};
 use sb_world::{BlockTable, world::SectionKey};
@@ -82,7 +82,7 @@ struct Job {
 }
 
 enum Update {
-    Mesh { key: SectionKey, origin: IVec3, level: u32, seq: u64, quads: Vec<Quad> },
+    Mesh { key: SectionKey, origin: IVec3, level: u32, seq: u64, mesh: SectionMesh },
     Remove { key: SectionKey, level: u32, seq: u64 },
     Level(u32),
 }
@@ -119,7 +119,10 @@ fn run() -> Res<()> {
         &std::fs::read(data.join("block_facts.json")).map_err(|e| format!("block_facts.json in {}: {e}", data.display()))?,
         table,
     )?));
-    let shapes: &'static Shapes = Box::leak(Box::new(Shapes::new(table)));
+    let shapes: &'static Shapes = Box::leak(Box::new(Shapes::from_facts(table, &facts.boxes, |s| {
+        let f = facts.get(s);
+        (f.flags, f.outline as usize)
+    })));
 
     // Sign in (or not) and join, before opening the window.
     let endpoints = sb_auth::Endpoints::live();
@@ -162,9 +165,9 @@ fn run() -> Res<()> {
                     Ok(Ok(job)) => job,
                     _ => return,
                 };
-                let mut quads = Vec::new();
-                mesher.mesh_from(&job.states, shapes, &mut quads);
-                let update = Update::Mesh { key: job.key, origin: job.origin, level: job.level, seq: job.seq, quads };
+                let mut mesh = SectionMesh::default();
+                mesher.mesh_from(&job.states, shapes, &mut mesh);
+                let update = Update::Mesh { key: job.key, origin: job.origin, level: job.level, seq: job.seq, mesh };
                 if tx.send(update).is_err() {
                     return;
                 }
@@ -191,6 +194,7 @@ fn run() -> Res<()> {
         shared,
         updates: update_rx,
         colors: palette::colors(table),
+        flags: sb_render::block_flags(table),
         gpu: None,
         keys: HashSet::new(),
         grabbed: false,
@@ -318,6 +322,7 @@ struct App {
     shared: Arc<Shared>,
     updates: mpsc::Receiver<Update>,
     colors: Vec<u32>,
+    flags: Vec<u32>,
     gpu: Option<Gpu>,
     keys: HashSet<KeyCode>,
     grabbed: bool,
@@ -369,10 +374,10 @@ impl App {
                     }
                     self.applied.clear();
                 }
-                Update::Mesh { key, origin, level, seq, quads } => {
+                Update::Mesh { key, origin, level, seq, mesh } => {
                     if level == self.level && self.applied.get(&key).is_none_or(|&s| s < seq) {
                         self.applied.insert(key, seq);
-                        gpu.renderer.set_section(key, origin, &quads);
+                        gpu.renderer.set_section(key, origin, &mesh);
                     }
                 }
                 Update::Remove { key, level, seq } => {
@@ -518,7 +523,7 @@ impl ApplicationHandler for App {
             color_space: Default::default(),
         };
         surface.configure(&device, &config);
-        let renderer = Renderer::new(device, queue, format, &self.colors);
+        let renderer = Renderer::new(device, queue, format, &self.colors, &self.flags);
         println!("click the window to play (Esc releases the mouse). WASD, Space jump, Shift sneak, Ctrl sprint.");
         self.gpu = Some(Gpu { window, surface, config, renderer });
     }

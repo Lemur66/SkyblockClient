@@ -29,7 +29,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let trace = Trace::read(&mut std::io::BufReader::new(std::fs::File::open(source)?))?;
         trace.replay()?.0
     };
-    let shapes = Shapes::new(&table);
+    // With block_facts.json (env FACTS), shapes come from vanilla's outlines.
+    let facts_json = std::env::var("FACTS").ok().map(std::fs::read).transpose()?;
+    let shapes = match &facts_json {
+        Some(bytes) => {
+            let facts = sb_physics::BlockFacts::from_json(bytes, &table)?;
+            Shapes::from_facts(&table, &facts.boxes, |s| {
+                let f = facts.get(s);
+                (f.flags, f.outline as usize)
+            })
+        }
+        None => Shapes::new(&table),
+    };
     let t = Instant::now();
     let meshes = sb_mesh::mesh_all(&world, &shapes, std::thread::available_parallelism()?.get());
     println!("meshed {} sections in {:.0} ms", meshes.len(), t.elapsed().as_secs_f64() * 1e3);
@@ -49,10 +60,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     }))?;
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-    let mut r = Renderer::new(device.clone(), queue.clone(), format, &palette::colors(&table));
-    for (key, quads) in &meshes {
+    let mut r = Renderer::new(device.clone(), queue.clone(), format, &palette::colors(&table), &sb_render::block_flags(&table));
+    for (key, mesh) in &meshes {
         let origin = IVec3::new(key.x * 16, world.min_y + key.sy * 16, key.z * 16);
-        r.set_section(*key, origin, quads);
+        r.set_section(*key, origin, mesh);
     }
     println!("uploaded {} quads; multi-draw: {}", r.quads_stored(), r.uses_multi_draw());
 

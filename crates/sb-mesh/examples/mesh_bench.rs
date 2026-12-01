@@ -1,7 +1,7 @@
 //! Mesh every section of a recorded session and report the speed.
 //!
 //!     cargo run --profile fast -p sb-mesh --example mesh_bench -- <blocks.json> <trace> [threads]
-use sb_mesh::{Mesher, Quad, Shapes};
+use sb_mesh::{Mesher, SectionMesh, Shapes};
 use sb_world::{BlockTable, trace::Trace, world::SectionKey};
 use std::time::Instant;
 
@@ -28,17 +28,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // One thread, several passes; report the best.
     let mut best = f64::MAX;
-    let mut quads: Vec<Quad> = Vec::new();
+    let mut mesh = SectionMesh::default();
     for _ in 0..5 {
-        quads.clear();
+        mesh.clear();
         let mut m = Mesher::default();
         let t = Instant::now();
         for &k in &keys {
             m.gather(&world, k);
-            m.mesh(&shapes, &mut quads);
+            m.mesh(&shapes, &mut mesh);
         }
         best = best.min(t.elapsed().as_secs_f64());
     }
+    let quads: Vec<_> = mesh.quads.iter().chain(&mesh.clear).copied().collect();
     let faces: usize = quads.iter().map(|q| q.area()).sum();
     println!(
         "1 thread: {} sections in {:.1} ms = {:.1} us/section",
@@ -63,12 +64,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let (world, shapes) = (&world, &shapes);
                     s.spawn(move || {
                         let mut m = Mesher::default();
-                        let mut out = Vec::new();
+                        let mut out = SectionMesh::default();
                         for &k in part {
                             m.gather(world, k);
                             m.mesh(shapes, &mut out);
                         }
-                        out.len()
+                        out.quads.len() + out.clear.len()
                     })
                 })
                 .collect::<Vec<_>>()

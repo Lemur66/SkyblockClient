@@ -14,6 +14,64 @@ use sb_world::{
 };
 pub use shape::{Shape, Shapes};
 
+/// A face smaller than a block, or a plant's diagonal, packed in 16 bytes.
+/// Positions and sizes are in 1/32 block, relative to the section origin.
+///
+/// | word | bits 0-15 | bits 16-31 |
+/// |------|-----------|------------|
+/// | 0    | x         | y          |
+/// | 1    | z         | width (u)  |
+/// | 2    | height (v)| face: 0-5 axis faces as [`Face`], 6/7 diagonals |
+/// | 3    | block     | (section slot, filled by the renderer) |
+///
+/// An axis face lies on the plane at its stored coordinate along the
+/// normal. Diagonal 6 runs from (x, z) to (x + w, z + w); 7 from (x, z + w)
+/// to (x + w, z).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct Detail(pub [u32; 4]);
+
+impl Detail {
+    pub fn new(pos: [u32; 3], w: u32, h: u32, face: u32, block: u16) -> Self {
+        Self([pos[0] | pos[1] << 16, pos[2] | w << 16, h | face << 16, u32::from(block)])
+    }
+    pub fn face(self) -> u32 {
+        self.0[2] >> 16 & 7
+    }
+    pub fn block(self) -> u16 {
+        self.0[3] as u16
+    }
+}
+
+/// Everything one section draws.
+#[derive(Default, Debug)]
+pub struct SectionMesh {
+    /// Opaque greedy quads, grouped by face in [`FACES`] order.
+    pub quads: Vec<Quad>,
+    /// Translucent greedy quads (glass, water).
+    pub clear: Vec<Quad>,
+    /// Opaque shaped faces and plants.
+    pub detail: Vec<Detail>,
+    /// Translucent shaped faces (glass panes).
+    pub detail_clear: Vec<Detail>,
+}
+
+impl SectionMesh {
+    pub fn is_empty(&self) -> bool {
+        self.quads.is_empty() && self.clear.is_empty() && self.detail.is_empty() && self.detail_clear.is_empty()
+    }
+    pub fn clear(&mut self) {
+        self.quads.clear();
+        self.clear.clear();
+        self.detail.clear();
+        self.detail_clear.clear();
+    }
+    /// Quads and details in total.
+    pub fn len(&self) -> usize {
+        self.quads.len() + self.clear.len() + self.detail.len() + self.detail_clear.len()
+    }
+}
+
 /// Padded section: 16^3 plus a one-block border from the neighbours.
 pub const P: usize = 18;
 pub const PADDED: usize = P * P * P;
@@ -121,6 +179,7 @@ pub struct Mesher {
     cells: Box<[u32; PADDED]>,
     center: Box<[StateId; SIZE]>,
     mask: [u32; 256],
+    mask_clear: [u32; 256],
     /// The center section is all air: nothing to draw.
     empty: bool,
 }
@@ -132,6 +191,7 @@ impl Default for Mesher {
             cells: Box::new([0; PADDED]),
             center: Box::new([0; SIZE]),
             mask: [0; 256],
+            mask_clear: [0; 256],
             empty: true,
         }
     }
@@ -198,7 +258,7 @@ impl Mesher {
     }
 
     /// Mesh a buffer made by [`Mesher::snapshot`].
-    pub fn mesh_from(&mut self, states: &[StateId; PADDED], shapes: &Shapes, out: &mut Vec<Quad>) {
+    pub fn mesh_from(&mut self, states: &[StateId; PADDED], shapes: &Shapes, out: &mut SectionMesh) {
         self.states.copy_from_slice(states);
         self.empty = false;
         self.mesh(shapes, out);
@@ -217,13 +277,15 @@ impl Mesher {
         }
     }
 
-    /// Mesh the gathered section, appending quads to `out`.
-    pub fn mesh(&mut self, shapes: &Shapes, out: &mut Vec<Quad>) {
+    /// Mesh the gathered section, appending to `out`.
+    pub fn mesh(&mut self, shapes: &Shapes, out: &mut SectionMesh) {
         if self.empty {
             return;
         }
+        let mut any_detail = false;
         for (cell, &state) in self.cells.iter_mut().zip(self.states.iter()) {
             *cell = shapes.cell(state);
+            any_detail |= matches!(Shape::from_cell(*cell), Shape::Detail | Shape::Cross);
         }
         let s = &*self.cells;
         for face in FACES {
@@ -231,8 +293,9 @@ impl Mesher {
             let normal = face.normal();
             let step = normal[0] + normal[1] * (P * P) as i32 + normal[2] * P as i32;
             for layer in 0..16 {
-                // Visible faces in this layer: block index + 1, or 0.
-                let mut any = false;
+                // Visible faces in this layer: block index + 1, or 0; opaque
+                // and translucent kinds in separate masks.
+                let (mut any, mut any_clear) = (false, false);
                 for vv in 0..16 {
                     for uu in 0..16 {
                         let mut c = [0usize; 3];
@@ -242,23 +305,91 @@ impl Mesher {
                         let here = pidx(c[0], c[1], c[2]);
                         let cell = s[here];
                         let next = s[(here as i32 + step) as usize];
-                        let m = if shape::cell_face_visible(cell, next) {
-                            any = true;
-                            (cell & 0xffff) + 1
-                        } else {
-                            0
-                        };
+                        let (mut m, mut mc) = (0, 0);
+                        if shape::cell_face_visible(cell, next) {
+                            if matches!(Shape::from_cell(cell), Shape::Glass | Shape::Fluid) {
+                                any_clear = true;
+                                mc = (cell & 0xffff) + 1;
+                            } else {
+                                any = true;
+                                m = (cell & 0xffff) + 1;
+                            }
+                        }
                         self.mask[vv * 16 + uu] = m;
+                        self.mask_clear[vv * 16 + uu] = mc;
                     }
                 }
+                let quad = |uu: usize, vv: usize, w: usize, h: usize, m: u32| {
+                    let mut pos = [0usize; 3];
+                    pos[n] = layer;
+                    pos[u] = uu;
+                    pos[v] = vv;
+                    Quad::new(pos, w, h, face, (m - 1) as u16)
+                };
                 if any {
-                    greedy(&mut self.mask, |uu, vv, w, h, m| {
-                        let mut pos = [0usize; 3];
-                        pos[n] = layer;
-                        pos[u] = uu;
-                        pos[v] = vv;
-                        out.push(Quad::new(pos, w, h, face, (m - 1) as u16));
-                    });
+                    greedy(&mut self.mask, |a, b, c, d, m| out.quads.push(quad(a, b, c, d, m)));
+                }
+                if any_clear {
+                    greedy(&mut self.mask_clear, |a, b, c, d, m| out.clear.push(quad(a, b, c, d, m)));
+                }
+            }
+        }
+        if any_detail {
+            self.mesh_details(shapes, out);
+        }
+    }
+
+    /// Shaped blocks from their outline boxes, and plants as crosses.
+    fn mesh_details(&self, shapes: &Shapes, out: &mut SectionMesh) {
+        let s = &*self.cells;
+        for y in 0..16 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    let here = pidx(x + 1, y + 1, z + 1);
+                    let cell = s[here];
+                    let kind = Shape::from_cell(cell);
+                    if !matches!(kind, Shape::Detail | Shape::Cross) {
+                        continue;
+                    }
+                    let block = (cell & 0xffff) as u16;
+                    let state = self.states[here];
+                    let boxes = shapes.boxes(state);
+                    let list = if shapes.translucent(block) { &mut out.detail_clear } else { &mut out.detail };
+                    let base = [x as u32 * 32, y as u32 * 32, z as u32 * 32];
+                    let q = |v: f32| (v.clamp(0.0, 1.0) * 32.0).round() as u32;
+                    if kind == Shape::Cross {
+                        let top = boxes.iter().map(|b| b[4]).fold(0.0f32, f32::max).max(0.5);
+                        for diagonal in [6, 7] {
+                            list.push(Detail::new(base, 32, q(top), diagonal, block));
+                        }
+                        continue;
+                    }
+                    for b in boxes {
+                        let (min, max) = ([q(b[0]), q(b[1]), q(b[2])], [q(b[3]), q(b[4]), q(b[5])]);
+                        for face in FACES {
+                            let (n, u, v) = face.axes();
+                            let positive = face as u8 & 1 == 1;
+                            let plane = if positive { max[n] } else { min[n] };
+                            // A face on the block's own boundary is hidden by a
+                            // solid neighbour.
+                            if plane == if positive { 32 } else { 0 } {
+                                let nn = face.normal();
+                                let next = s[(here as i32 + nn[0] + nn[1] * (P * P) as i32 + nn[2] * P as i32) as usize];
+                                if Shape::from_cell(next) == Shape::Solid {
+                                    continue;
+                                }
+                            }
+                            let (w, h) = (max[u] - min[u], max[v] - min[v]);
+                            if w == 0 || h == 0 {
+                                continue;
+                            }
+                            let mut pos = [0u32; 3];
+                            pos[n] = base[n] + plane;
+                            pos[u] = base[u] + min[u];
+                            pos[v] = base[v] + min[v];
+                            list.push(Detail::new(pos, w, h, face as u32, block));
+                        }
+                    }
                 }
             }
         }
@@ -300,17 +431,17 @@ fn greedy(mask: &mut [u32; 256], mut emit: impl FnMut(usize, usize, usize, usize
 }
 
 /// Mesh one section of `world` with a fresh mesher (convenience).
-pub fn mesh_section(world: &World, shapes: &Shapes, key: SectionKey) -> Vec<Quad> {
+pub fn mesh_section(world: &World, shapes: &Shapes, key: SectionKey) -> SectionMesh {
     let mut m = Mesher::default();
     m.gather(world, key);
-    let mut out = Vec::new();
+    let mut out = SectionMesh::default();
     m.mesh(shapes, &mut out);
     out
 }
 
 /// Mesh every loaded section of `world` on `threads` worker threads.
 /// Sections with no visible faces are left out.
-pub fn mesh_all(world: &World, shapes: &Shapes, threads: usize) -> Vec<(SectionKey, Vec<Quad>)> {
+pub fn mesh_all(world: &World, shapes: &Shapes, threads: usize) -> Vec<(SectionKey, SectionMesh)> {
     let keys: Vec<SectionKey> = world
         .columns()
         .flat_map(|((x, z), c)| (0..c.sections.len() as i32).map(move |sy| SectionKey { x, sy, z }))
@@ -328,10 +459,10 @@ pub fn mesh_all(world: &World, shapes: &Shapes, threads: usize) -> Vec<(SectionK
                     let mut out = Vec::new();
                     for &k in part {
                         m.gather(world, k);
-                        let mut quads = Vec::new();
-                        m.mesh(shapes, &mut quads);
-                        if !quads.is_empty() {
-                            out.push((k, quads));
+                        let mut mesh = SectionMesh::default();
+                        m.mesh(shapes, &mut mesh);
+                        if !mesh.is_empty() {
+                            out.push((k, mesh));
                         }
                     }
                     out

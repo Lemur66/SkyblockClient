@@ -1,16 +1,17 @@
 //! SkyblockClient's world renderer.
 //!
-//! Section meshes ([`sb_mesh::Quad`]s, 8 bytes each) live in one GPU buffer
-//! (the arena). Each frame the renderer culls sections against the view
-//! frustum, skips each section's face groups that point away from the
-//! camera, and draws everything left with one `multi_draw_indirect` call
-//! where the GPU supports it (one draw per visible range otherwise). The
-//! vertex shader expands each quad into two triangles.
+//! Section meshes live in two GPU arenas: greedy quads ([`sb_mesh::Quad`],
+//! 8 bytes) and shaped faces ([`sb_mesh::Detail`], 16 bytes). Each frame the
+//! renderer culls sections against the view frustum, skips each section's
+//! face groups that point away from the camera, and draws: opaque quads,
+//! opaque details, then translucent quads and details back to front. Each of
+//! those is one `multi_draw_indirect` call where the GPU supports it. The
+//! vertex shaders expand quads into triangles (vertex pulling).
 
 pub mod palette;
 
 use glam::{DVec3, IVec3, Mat4, Vec3, Vec4};
-use sb_mesh::Quad;
+use sb_mesh::{Detail, SectionMesh};
 use sb_world::world::SectionKey;
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
@@ -84,9 +85,14 @@ impl Frustum {
 struct Entry {
     slot: u16,
     origin: IVec3,
-    start: u32,
-    /// Quads per face, in [`sb_mesh::FACES`] order (the mesher emits them in that order).
+    /// Quad arena: opaque quads by face (counts), then translucent quads.
+    quad_start: u32,
     counts: [u32; 6],
+    clear: u32,
+    /// Detail arena: opaque details, then translucent details.
+    detail_start: u32,
+    detail: u32,
+    detail_clear: u32,
 }
 
 /// First-fit allocator over quad indices: free (start, len) ranges, sorted.
@@ -134,15 +140,44 @@ impl Ranges {
     }
 }
 
+/// One GPU buffer of fixed-size elements with an allocator.
 struct Arena {
     buffer: wgpu::Buffer,
     ranges: Ranges,
+    element: u64,
+    label: &'static str,
 }
 
-fn arena_buffer(device: &wgpu::Device, capacity: u32) -> wgpu::Buffer {
+impl Arena {
+    fn new(device: &wgpu::Device, label: &'static str, element: u64, capacity: u32) -> Self {
+        Self { buffer: arena_buffer(device, label, element, capacity), ranges: Ranges::new(capacity), element, label }
+    }
+
+    /// Allocate `len` elements, growing (and copying) the buffer if needed.
+    /// Returns whether the buffer was replaced.
+    fn alloc(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, len: u32) -> (u32, bool) {
+        let mut grew = false;
+        loop {
+            if let Some(s) = self.ranges.alloc(len) {
+                return (s, grew);
+            }
+            let old = self.ranges.capacity;
+            let new = (old * 2).max(old + len);
+            let buffer = arena_buffer(device, self.label, self.element, new);
+            let mut enc = device.create_command_encoder(&Default::default());
+            enc.copy_buffer_to_buffer(&self.buffer, 0, &buffer, 0, u64::from(old) * self.element);
+            queue.submit([enc.finish()]);
+            self.buffer = buffer;
+            self.ranges.extend(new - old);
+            grew = true;
+        }
+    }
+}
+
+fn arena_buffer(device: &wgpu::Device, label: &str, element: u64, capacity: u32) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("quad arena"),
-        size: u64::from(capacity) * 8,
+        label: Some(label),
+        size: u64::from(capacity) * element,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     })
@@ -153,6 +188,7 @@ fn arena_buffer(device: &wgpu::Device, capacity: u32) -> wgpu::Buffer {
 pub struct FrameStats {
     pub sections: u32,
     pub sections_visible: u32,
+    /// Quads and details drawn.
     pub quads: u32,
     pub draws: u32,
 }
@@ -160,13 +196,18 @@ pub struct FrameStats {
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    pipeline: wgpu::RenderPipeline,
+    opaque: wgpu::RenderPipeline,
+    detail: wgpu::RenderPipeline,
+    clear: wgpu::RenderPipeline,
+    detail_clear: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
     camera: wgpu::Buffer,
     sections_buf: wgpu::Buffer,
     colors: wgpu::Buffer,
-    arena: Arena,
+    flags: wgpu::Buffer,
+    quads: Arena,
+    details: Arena,
     indirect: wgpu::Buffer,
     indirect_capacity: u32,
     multi_draw: bool,
@@ -194,13 +235,24 @@ pub fn wanted_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
     }
 }
 
+/// Per-block flags for the shaders: bit 0 = fluid (lowered top).
+pub fn block_flags(table: &sb_world::BlockTable) -> Vec<u32> {
+    table
+        .blocks()
+        .iter()
+        .map(|b| u32::from(matches!(&*b.name, "minecraft:water" | "minecraft:lava")))
+        .collect()
+}
+
 impl Renderer {
-    /// `colors`: one RGBA8 per block index ([`palette::colors`]).
+    /// `colors`: one RGBA8 per block index ([`palette::colors`]); `flags`:
+    /// one per block index ([`block_flags`]).
     pub fn new(
         device: wgpu::Device,
         queue: wgpu::Queue,
         target: wgpu::TextureFormat,
         colors: &[u32],
+        flags: &[u32],
     ) -> Self {
         let multi_draw = device.features().contains(wgpu::Features::INDIRECT_FIRST_INSTANCE);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -233,6 +285,8 @@ impl Renderer {
                 storage(1),
                 storage(2),
                 storage(3),
+                storage(4),
+                storage(5),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -240,43 +294,50 @@ impl Renderer {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("world"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                // Reverse-Z.
-                depth_compare: Some(wgpu::CompareFunction::Greater),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let pipeline = |label: &str, vs: &str, fs: &str, translucent: bool, cull: bool| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some(vs),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fs),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target,
+                        blend: translucent.then_some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: cull.then_some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    // Translucent surfaces test depth but do not write it.
+                    depth_write_enabled: Some(!translucent),
+                    // Reverse-Z.
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let opaque = pipeline("opaque", "vs_quad", "fs_opaque", false, true);
+        let detail = pipeline("detail", "vs_detail", "fs_opaque", false, false);
+        let clear = pipeline("clear", "vs_quad", "fs_clear", true, true);
+        let detail_clear = pipeline("detail clear", "vs_detail", "fs_clear", true, false);
         let camera = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("camera"),
             size: std::mem::size_of::<CameraUniform>() as u64,
@@ -289,25 +350,35 @@ impl Renderer {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let colors = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("block colors"),
-            contents: bytemuck::cast_slice(if colors.is_empty() { &[0u32] } else { colors }),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let arena = Arena { buffer: arena_buffer(&device, 1 << 20), ranges: Ranges::new(1 << 20) };
+        let init = |label, data: &[u32]| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytemuck::cast_slice(if data.is_empty() { &[0u32] } else { data }),
+                usage: wgpu::BufferUsages::STORAGE,
+            })
+        };
+        let colors = init("block colors", colors);
+        let flags = init("block flags", flags);
+        let quads = Arena::new(&device, "quad arena", 8, 1 << 20);
+        let details = Arena::new(&device, "detail arena", 16, 1 << 18);
         let indirect_capacity = 4096;
         let indirect = indirect_buffer(&device, indirect_capacity);
-        let bind_group = bind_group(&device, &layout, &camera, &arena.buffer, &sections_buf, &colors);
+        let bind_group = bind_group(&device, &layout, [&camera, &quads.buffer, &sections_buf, &colors, &details.buffer, &flags]);
         Self {
             device,
             queue,
-            pipeline,
+            opaque,
+            detail,
+            clear,
+            detail_clear,
             layout,
             bind_group,
             camera,
             sections_buf,
             colors,
-            arena,
+            flags,
+            quads,
+            details,
             indirect,
             indirect_capacity,
             multi_draw,
@@ -327,53 +398,100 @@ impl Renderer {
         &self.queue
     }
 
-    /// Whether frames are drawn with one multi-draw call.
+    /// Whether frames are drawn with one multi-draw call per pass.
     pub fn uses_multi_draw(&self) -> bool {
         self.multi_draw
     }
 
-    /// Quads currently stored on the GPU.
+    /// Quads and details currently stored on the GPU.
     pub fn quads_stored(&self) -> u32 {
-        self.arena.ranges.used()
+        self.quads.ranges.used() + self.details.ranges.used()
     }
 
-    /// Replace a section's mesh (empty `quads` removes it). `origin` is the
+    /// Bytes of mesh data on the GPU.
+    pub fn bytes_stored(&self) -> u64 {
+        u64::from(self.quads.ranges.used()) * 8 + u64::from(self.details.ranges.used()) * 16
+    }
+
+    /// Replace a section's mesh (an empty mesh removes it). `origin` is the
     /// section's lowest block corner in world coordinates.
-    pub fn set_section(&mut self, key: SectionKey, origin: IVec3, quads: &[Quad]) {
+    pub fn set_section(&mut self, key: SectionKey, origin: IVec3, mesh: &SectionMesh) {
         self.remove_section(key);
-        if quads.is_empty() {
+        if mesh.is_empty() {
             return;
         }
         let Some(slot) = self.free_slots.pop() else { return };
-        let len = quads.len() as u32;
-        let start = loop {
-            if let Some(s) = self.arena.ranges.alloc(len) {
-                break s;
-            }
-            self.grow(len);
-        };
+        let slot_bits = u32::from(slot) << 16;
         let mut counts = [0u32; 6];
-        let mut data: Vec<[u32; 2]> = Vec::with_capacity(quads.len());
         let mut last = 0;
-        for q in quads {
+        let mut quad_data: Vec<[u32; 2]> = Vec::with_capacity(mesh.quads.len() + mesh.clear.len());
+        for q in &mesh.quads {
             let f = q.face() as usize;
             debug_assert!(f >= last, "quads must be grouped by face");
             last = f;
             counts[f] += 1;
-            data.push([q.0 as u32, (q.0 >> 32) as u32 & 0xffff | u32::from(slot) << 16]);
+            quad_data.push([q.0 as u32, (q.0 >> 32) as u32 & 0xffff | slot_bits]);
         }
-        self.queue.write_buffer(&self.arena.buffer, u64::from(start) * 8, bytemuck::cast_slice(&data));
+        for q in &mesh.clear {
+            quad_data.push([q.0 as u32, (q.0 >> 32) as u32 & 0xffff | slot_bits]);
+        }
+        let detail_data: Vec<[u32; 4]> = mesh
+            .detail
+            .iter()
+            .chain(&mesh.detail_clear)
+            .map(|d: &Detail| [d.0[0], d.0[1], d.0[2], d.0[3] & 0xffff | slot_bits])
+            .collect();
+        let mut rebind = false;
+        let quad_start = if quad_data.is_empty() {
+            0
+        } else {
+            let (s, grew) = self.quads.alloc(&self.device, &self.queue, quad_data.len() as u32);
+            rebind |= grew;
+            self.queue.write_buffer(&self.quads.buffer, u64::from(s) * 8, bytemuck::cast_slice(&quad_data));
+            s
+        };
+        let detail_start = if detail_data.is_empty() {
+            0
+        } else {
+            let (s, grew) = self.details.alloc(&self.device, &self.queue, detail_data.len() as u32);
+            rebind |= grew;
+            self.queue.write_buffer(&self.details.buffer, u64::from(s) * 16, bytemuck::cast_slice(&detail_data));
+            s
+        };
+        if rebind {
+            self.bind_group = bind_group(
+                &self.device,
+                &self.layout,
+                [&self.camera, &self.quads.buffer, &self.sections_buf, &self.colors, &self.details.buffer, &self.flags],
+            );
+        }
         self.queue.write_buffer(
             &self.sections_buf,
             u64::from(slot) * 16,
             bytemuck::cast_slice(&[origin.x, origin.y, origin.z, 0]),
         );
-        self.entries.insert(key, Entry { slot, origin, start, counts });
+        self.entries.insert(key, Entry {
+            slot,
+            origin,
+            quad_start,
+            counts,
+            clear: mesh.clear.len() as u32,
+            detail_start,
+            detail: mesh.detail.len() as u32,
+            detail_clear: mesh.detail_clear.len() as u32,
+        });
     }
 
     pub fn remove_section(&mut self, key: SectionKey) {
         if let Some(e) = self.entries.remove(&key) {
-            self.arena.ranges.release(e.start, e.counts.iter().sum());
+            let quads = e.counts.iter().sum::<u32>() + e.clear;
+            if quads > 0 {
+                self.quads.ranges.release(e.quad_start, quads);
+            }
+            let details = e.detail + e.detail_clear;
+            if details > 0 {
+                self.details.ranges.release(e.detail_start, details);
+            }
             self.free_slots.push(e.slot);
         }
     }
@@ -384,20 +502,6 @@ impl Renderer {
         for k in keys {
             self.remove_section(k);
         }
-    }
-
-    /// Double the arena (or more, to fit `need`), copying what it holds.
-    fn grow(&mut self, need: u32) {
-        let old = self.arena.ranges.capacity;
-        let new = (old * 2).max(old + need);
-        let buffer = arena_buffer(&self.device, new);
-        let mut enc = self.device.create_command_encoder(&Default::default());
-        enc.copy_buffer_to_buffer(&self.arena.buffer, 0, &buffer, 0, u64::from(old) * 8);
-        self.queue.submit([enc.finish()]);
-        self.arena.buffer = buffer;
-        self.arena.ranges.extend(new - old);
-        self.bind_group =
-            bind_group(&self.device, &self.layout, &self.camera, &self.arena.buffer, &self.sections_buf, &self.colors);
     }
 
     fn depth_view(&mut self, width: u32, height: u32) -> wgpu::TextureView {
@@ -419,6 +523,22 @@ impl Renderer {
         let view = tex.create_view(&Default::default());
         self.depth = Some((view.clone(), width, height));
         view
+    }
+
+    fn push_draw(draws: &mut Vec<wgpu::util::DrawIndirectArgs>, start: u32, count: u32) {
+        if count == 0 {
+            return;
+        }
+        // Extend the previous draw when the ranges touch.
+        match draws.last_mut() {
+            Some(d) if d.first_instance + d.instance_count == start => d.instance_count += count,
+            _ => draws.push(wgpu::util::DrawIndirectArgs {
+                vertex_count: 6,
+                instance_count: count,
+                first_vertex: 0,
+                first_instance: start,
+            }),
+        }
     }
 
     /// Draw the world into `target` (`width` x `height`).
@@ -445,42 +565,60 @@ impl Renderer {
             }),
         );
 
-        // Cull, and build the draw list.
+        // Cull, then build the four draw lists: opaque quads, opaque details,
+        // translucent quads and translucent details (far to near).
         let frustum = Frustum::new(view_proj);
         let fog2 = (camera.fog + 28.0) * (camera.fog + 28.0);
         let mut stats = FrameStats { sections: self.entries.len() as u32, ..Default::default() };
-        self.draws.clear();
+        let mut visible: Vec<(f32, &Entry)> = Vec::new();
         for e in self.entries.values() {
             let min = (e.origin - origin).as_vec3() - frac;
             let max = min + Vec3::splat(16.0);
             let center = min + Vec3::splat(8.0);
-            if center.length_squared() > fog2 || !frustum.sees(min, max) {
+            let d2 = center.length_squared();
+            if d2 > fog2 || !frustum.sees(min, max) {
                 continue;
             }
-            stats.sections_visible += 1;
+            visible.push((d2, e));
+        }
+        stats.sections_visible = visible.len() as u32;
+        self.draws.clear();
+        let mut lists = [0usize; 4];
+        for &(_, e) in &visible {
+            let min = (e.origin - origin).as_vec3() - frac;
+            let max = min + Vec3::splat(16.0);
             // Face groups that can face the camera, which sits at 0. A -X
             // face is seen from smaller x, so only if some -X face plane lies
             // above 0 (max.x > 0); a +X face only if one lies below 0.
             let facing = [max.x > 0.0, min.x < 0.0, max.y > 0.0, min.y < 0.0, max.z > 0.0, min.z < 0.0];
-            let mut start = e.start;
-            for (f, &visible) in facing.iter().enumerate() {
+            let mut start = e.quad_start;
+            for (f, &see) in facing.iter().enumerate() {
                 let n = e.counts[f];
-                if n > 0 && visible {
-                    // Extend the previous draw when the ranges touch.
-                    match self.draws.last_mut() {
-                        Some(d) if d.first_instance + d.instance_count == start => d.instance_count += n,
-                        _ => self.draws.push(wgpu::util::DrawIndirectArgs {
-                            vertex_count: 6,
-                            instance_count: n,
-                            first_vertex: 0,
-                            first_instance: start,
-                        }),
-                    }
+                if see {
+                    Self::push_draw(&mut self.draws, start, n);
                     stats.quads += n;
                 }
                 start += n;
             }
         }
+        lists[0] = self.draws.len();
+        for &(_, e) in &visible {
+            Self::push_draw(&mut self.draws, e.detail_start, e.detail);
+            stats.quads += e.detail;
+        }
+        lists[1] = self.draws.len();
+        visible.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for &(_, e) in &visible {
+            let start = e.quad_start + e.counts.iter().sum::<u32>();
+            Self::push_draw(&mut self.draws, start, e.clear);
+            stats.quads += e.clear;
+        }
+        lists[2] = self.draws.len();
+        for &(_, e) in &visible {
+            Self::push_draw(&mut self.draws, e.detail_start + e.detail, e.detail_clear);
+            stats.quads += e.detail_clear;
+        }
+        lists[3] = self.draws.len();
         stats.draws = self.draws.len() as u32;
 
         if self.multi_draw && !self.draws.is_empty() {
@@ -518,16 +656,21 @@ impl Renderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
-        if self.multi_draw {
-            if !self.draws.is_empty() {
-                pass.multi_draw_indirect(&self.indirect, 0, self.draws.len() as u32);
+        let pipelines = [&self.opaque, &self.detail, &self.clear, &self.detail_clear];
+        let mut from = 0;
+        for (pipeline, &to) in pipelines.iter().zip(&lists) {
+            if to > from {
+                pass.set_pipeline(pipeline);
+                if self.multi_draw {
+                    pass.multi_draw_indirect(&self.indirect, from as u64 * 16, (to - from) as u32);
+                } else {
+                    for d in &self.draws[from..to] {
+                        pass.draw(0..6, d.first_instance..d.first_instance + d.instance_count);
+                    }
+                }
             }
-        } else {
-            for d in &self.draws {
-                pass.draw(0..6, d.first_instance..d.first_instance + d.instance_count);
-            }
+            from = to;
         }
         stats
     }
@@ -547,24 +690,13 @@ fn indirect_buffer(device: &wgpu::Device, capacity: u32) -> wgpu::Buffer {
     })
 }
 
-fn bind_group(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    camera: &wgpu::Buffer,
-    arena: &wgpu::Buffer,
-    sections: &wgpu::Buffer,
-    colors: &wgpu::Buffer,
-) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("world"),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: camera.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: arena.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 2, resource: sections.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 3, resource: colors.as_entire_binding() },
-        ],
-    })
+fn bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, buffers: [&wgpu::Buffer; 6]) -> wgpu::BindGroup {
+    let entries: Vec<_> = buffers
+        .iter()
+        .enumerate()
+        .map(|(i, b)| wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() })
+        .collect();
+    device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("world"), layout, entries: &entries })
 }
 
 #[cfg(test)]

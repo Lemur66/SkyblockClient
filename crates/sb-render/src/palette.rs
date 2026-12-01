@@ -6,12 +6,24 @@
 use sb_world::BlockTable;
 
 /// RGBA8 packed as `r | g << 8 | b << 16 | a << 24`, one per block index.
+/// Alpha below 255 only matters for blocks drawn in the translucent pass.
 pub fn colors(table: &BlockTable) -> Vec<u32> {
-    table.blocks().iter().map(|b| pack(color(&b.name))).collect()
+    table.blocks().iter().map(|b| pack(color(&b.name), alpha(&b.name))).collect()
 }
 
-fn pack([r, g, b]: [u8; 3]) -> u32 {
-    u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16 | 0xff << 24
+fn pack([r, g, b]: [u8; 3], a: u8) -> u32 {
+    u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16 | u32::from(a) << 24
+}
+
+fn alpha(name: &str) -> u8 {
+    let short = name.strip_prefix("minecraft:").unwrap_or(name);
+    match short {
+        "water" | "bubble_column" => 150,
+        "glass" | "glass_pane" => 70,
+        "ice" | "frosted_ice" | "slime_block" | "honey_block" => 190,
+        s if s.ends_with("stained_glass") || s.ends_with("stained_glass_pane") => 130,
+        _ => 255,
+    }
 }
 
 const NAMED: &[(&str, [u8; 3])] = &[
@@ -61,6 +73,24 @@ const NAMED: &[(&str, [u8; 3])] = &[
     ("gold_ore", [143, 140, 125]),
     ("diamond_ore", [121, 141, 140]),
     ("glass", [200, 220, 230]),
+    ("glass_pane", [200, 220, 230]),
+    ("oak_slab", [162, 130, 78]),
+    ("oak_stairs", [162, 130, 78]),
+    ("oak_fence", [162, 130, 78]),
+    ("cobblestone_stairs", [110, 110, 110]),
+    ("stone_slab", [125, 125, 125]),
+    ("stone_bricks", [122, 121, 122]),
+    ("bricks", [150, 97, 83]),
+    ("torch", [255, 200, 90]),
+    ("wall_torch", [255, 200, 90]),
+    ("poppy", [200, 40, 30]),
+    ("dandelion", [240, 210, 40]),
+    ("fern", [88, 140, 60]),
+    ("seagrass", [50, 130, 70]),
+    ("kelp", [70, 120, 40]),
+    ("kelp_plant", [70, 120, 40]),
+    ("sugar_cane", [140, 180, 90]),
+    ("lily_pad", [40, 120, 40]),
 ];
 
 fn color(name: &str) -> [u8; 3] {

@@ -26,7 +26,8 @@ use winit::{
 
 struct Scene {
     colors: Vec<u32>,
-    meshes: Vec<(sb_world::world::SectionKey, IVec3, Vec<sb_mesh::Quad>)>,
+    flags: Vec<u32>,
+    meshes: Vec<(sb_world::world::SectionKey, IVec3, sb_mesh::SectionMesh)>,
     start: DVec3,
 }
 
@@ -74,7 +75,7 @@ fn load(blocks: &str, trace: &str) -> Result<Scene, Box<dyn std::error::Error>> 
         .into_iter()
         .map(|(k, q)| (k, IVec3::new(k.x * 16, world.min_y + k.sy * 16, k.z * 16), q))
         .collect();
-    Ok(Scene { colors: palette::colors(&table), meshes, start })
+    Ok(Scene { colors: palette::colors(&table), flags: sb_render::block_flags(&table), meshes, start })
 }
 
 impl ApplicationHandler for App {
@@ -130,9 +131,9 @@ impl ApplicationHandler for App {
         };
         surface.configure(&device, &config);
         let scene = self.scene.take().expect("scene");
-        let mut renderer = Renderer::new(device, queue, format, &scene.colors);
-        for (key, origin, quads) in &scene.meshes {
-            renderer.set_section(*key, *origin, quads);
+        let mut renderer = Renderer::new(device, queue, format, &scene.colors, &scene.flags);
+        for (key, origin, mesh) in &scene.meshes {
+            renderer.set_section(*key, *origin, mesh);
         }
         println!(
             "uploaded {} quads ({} MiB); one draw call per frame: {}; present mode {:?}",

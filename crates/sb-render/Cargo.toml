@@ -14,6 +14,7 @@ bytemuck = { version = "1.24", features = ["derive"] }
 glam = { version = "0.30", features = ["bytemuck"] }
 
 [dev-dependencies]
+sb-physics = { path = "../sb-physics" }
 pollster = "0.4"
 png = "0.18"
 winit = "0.30.13"

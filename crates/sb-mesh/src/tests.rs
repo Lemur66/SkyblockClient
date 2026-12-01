@@ -19,13 +19,113 @@ fn table() -> BlockTable {
     .unwrap()
 }
 
+/// Greedy quads, opaque then translucent, with name-only shapes.
 fn mesh(f: impl Fn(i32, i32, i32) -> StateId) -> Vec<Quad> {
     let shapes = Shapes::new(&table());
     let mut m = Mesher::default();
     m.gather_with(f);
-    let mut out = Vec::new();
+    let mut out = SectionMesh::default();
+    m.mesh(&shapes, &mut out);
+    out.quads.into_iter().chain(out.clear).collect()
+}
+
+/// Shapes from exporter-style facts: air, stone (solid), glass (cube, not
+/// solid), a bottom slab, short grass (plant) and water.
+fn fact_shapes() -> (BlockTable, Shapes) {
+    let t = BlockTable::from_blocks_json(
+        br#"{
+        "minecraft:air": {"states": [{"default": true, "id": 0}]},
+        "minecraft:stone": {"states": [{"default": true, "id": 1}]},
+        "minecraft:glass": {"states": [{"default": true, "id": 2}]},
+        "minecraft:stone_slab": {"states": [{"default": true, "id": 3}]},
+        "minecraft:short_grass": {"states": [{"default": true, "id": 4}]},
+        "minecraft:water": {"states": [{"default": true, "id": 5}]}
+    }"#,
+    )
+    .unwrap();
+    let boxes = vec![
+        vec![],
+        vec![[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]],
+        vec![[0.0, 0.0, 0.0, 1.0, 0.5, 1.0]],
+        vec![[0.125, 0.0, 0.125, 0.875, 0.8125, 0.875]],
+    ];
+    let shapes = Shapes::from_facts(&t, &boxes, |s| match s {
+        0 => (shape::FLAG_AIR, 0),
+        1 => (shape::FLAG_SOLID_RENDER | 2, 1),
+        2 => (0, 1),
+        3 => (2, 2),
+        4 => (0, 3),
+        _ => (shape::FLAG_FLUID, 0),
+    });
+    (t, shapes)
+}
+
+fn mesh_facts(f: impl Fn(i32, i32, i32) -> StateId) -> SectionMesh {
+    let (_, shapes) = fact_shapes();
+    let mut m = Mesher::default();
+    m.gather_with(f);
+    let mut out = SectionMesh::default();
     m.mesh(&shapes, &mut out);
     out
+}
+
+#[test]
+fn facts_classify_shapes() {
+    let (_, s) = fact_shapes();
+    assert_eq!([0, 1, 2, 3, 4, 5].map(|i| s.shape(i)), [
+        Shape::Empty,
+        Shape::Solid,
+        Shape::Glass,
+        Shape::Detail,
+        Shape::Cross,
+        Shape::Fluid
+    ]);
+}
+
+#[test]
+fn a_slab_is_drawn_from_its_box() {
+    // A slab on stone: its bottom face is hidden by the stone, its top is a
+    // half-height face, its sides half as tall.
+    let out = mesh_facts(|x, y, z| match (x, y, z) {
+        (4, 4, 4) => 3,
+        (4, 3, 4) => 1,
+        _ => 0,
+    });
+    let slab: Vec<_> = out.detail.iter().filter(|d| d.block() == 3).collect();
+    assert_eq!(slab.len(), 5, "{slab:?}");
+    let top = slab.iter().find(|d| d.face() == Face::PosY as u32).unwrap();
+    // Plane at y = 4 + 0.5 blocks = 144/32; 32x32 (a full block wide).
+    assert_eq!(top.0, [4 * 32 | 144 << 16, 4 * 32 | 32 << 16, 32 | 3 << 16, 3]);
+    let side = slab.iter().find(|d| d.face() == Face::NegX as u32).unwrap();
+    assert_eq!(side.0[2] & 0xffff, 16, "half a block tall");
+}
+
+#[test]
+fn plants_are_crosses_and_glass_and_water_are_translucent() {
+    let out = mesh_facts(|x, y, z| match (x, y, z) {
+        (1, 1, 1) => 4,
+        (3, 1, 1) => 2,
+        (5, 1, 1) | (6, 1, 1) => 5,
+        _ => 0,
+    });
+    let cross: Vec<_> = out.detail.iter().filter(|d| d.block() == 4).map(|d| d.face()).collect();
+    assert_eq!(cross, [6, 7]);
+    assert!(out.quads.is_empty(), "no opaque cubes");
+    assert_eq!(out.clear.iter().filter(|q| q.block() == 2).count(), 6);
+    // Two water blocks side by side: the face between them is hidden, the
+    // rest merge into 6 quads.
+    assert_eq!(out.clear.iter().filter(|q| q.block() == 5).count(), 6);
+}
+
+#[test]
+fn solid_faces_behind_water_are_drawn() {
+    let out = mesh_facts(|x, y, z| match (x, y, z) {
+        (1, 1, 1) => 1,
+        (2, 1, 1) => 5,
+        _ => 0,
+    });
+    assert!(out.quads.iter().any(|q| q.block() == 1 && q.face() == Face::PosX));
+    assert!(!out.clear.iter().any(|q| q.block() == 5 && q.face() == Face::NegX), "water hides nothing but its face against stone goes");
 }
 
 fn inside(x: i32, y: i32, z: i32) -> bool {
@@ -136,7 +236,7 @@ fn gather_reads_neighbouring_sections() {
         }
     }
     let shapes = Shapes::new(&table());
-    let q = mesh_section(&w, &shapes, SectionKey { x: 0, sy: 0, z: 0 });
+    let q = mesh_section(&w, &shapes, SectionKey { x: 0, sy: 0, z: 0 }).quads;
     // With all eight neighbours loaded, the floor's sides are hidden: only
     // the top and the bottom (over the void) remain.
     let mut faces: Vec<_> = q.iter().map(|q| q.face() as u8).collect();
