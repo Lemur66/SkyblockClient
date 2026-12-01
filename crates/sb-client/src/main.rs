@@ -5,7 +5,7 @@
 //!     sb-client join <host[:port]> [seconds]
 //!     sb-client signin-test
 //!     sb-client world <host[:port]> <name> <blocks.json> [seconds] [--record file] [--view-distance n] [--cache dir]
-//!         [--facts block_facts.json] [--walk ticks]
+//!         [--facts block_facts.json] [--walk ticks] [--script keys:ticks,...]
 //!
 //! `world` joins offline, keeps a copy of the loaded world, and reports what
 //! it holds. `blocks.json` comes from the vanilla data generator
@@ -44,6 +44,7 @@ fn main() -> Res<()> {
                 cache: flag(&args, "--cache"),
                 facts: flag(&args, "--facts"),
                 walk: flag(&args, "--walk").and_then(|v| v.parse().ok()).unwrap_or(0),
+                script: flag(&args, "--script"),
             },
         ),
         _ => {
@@ -122,6 +123,7 @@ fn connect(
 fn play(address: &str, who: &Identity, seconds: u64) -> Res<()> {
     let (mut c, registries) = connect(address, who, 12)?;
     let mut session = Session::new(registries, None);
+    session.auto_respawn = true;
     stay(&mut c, &mut session, seconds, |_| Keys::default())?;
     Ok(())
 }
@@ -134,6 +136,33 @@ struct WorldOptions<'a> {
     facts: Option<&'a str>,
     /// Walk forward for the first n ticks (physics test).
     walk: u64,
+    /// Keys over time, e.g. `none:40,jump:20,forward+sprint:60` (physics tests).
+    script: Option<&'a str>,
+}
+
+/// Parse `keys:ticks,...`; keys joined by `+` from forward, back, left,
+/// right, jump, shift, sprint, none.
+fn parse_script(script: &str) -> Res<Vec<(Keys, u64)>> {
+    let mut out = Vec::new();
+    for part in script.split(',').filter(|p| !p.is_empty()) {
+        let (keys, ticks) = part.split_once(':').ok_or("script parts are keys:ticks")?;
+        let mut k = Keys::default();
+        for key in keys.split('+') {
+            match key {
+                "forward" => k.forward = true,
+                "back" => k.backward = true,
+                "left" => k.left = true,
+                "right" => k.right = true,
+                "jump" => k.jump = true,
+                "shift" => k.shift = true,
+                "sprint" => k.sprint = true,
+                "none" => {}
+                other => return Err(format!("unknown key {other}").into()),
+            }
+        }
+        out.push((k, ticks.parse()?));
+    }
+    Ok(out)
 }
 
 fn world(address: &str, name: &str, blocks: &str, seconds: u64, o: WorldOptions) -> Res<()> {
@@ -145,10 +174,24 @@ fn world(address: &str, name: &str, blocks: &str, seconds: u64, o: WorldOptions)
     };
     let (mut c, registries) = connect(address, &Identity::Offline(name), o.view_distance)?;
     let mut session = Session::new(registries, Some((&table, facts.as_ref())));
+    session.auto_respawn = true;
     session.recording = o.record.is_some();
     session.cache = o.cache.map(|dir| (std::path::PathBuf::from(dir), address.to_owned()));
     let walk = o.walk;
-    let result = stay(&mut c, &mut session, seconds, |tick| Keys { forward: tick < walk, ..Keys::default() });
+    let script = o.script.map(parse_script).transpose()?;
+    let result = stay(&mut c, &mut session, seconds, |tick| match &script {
+        Some(steps) => {
+            let mut t = tick;
+            for &(k, n) in steps {
+                if t < n {
+                    return k;
+                }
+                t -= n;
+            }
+            Keys::default()
+        }
+        None => Keys { forward: tick < walk, ..Keys::default() },
+    });
     if let (Some(path), Some(trace)) = (o.record, &session.record) {
         let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
         trace.write(&mut file)?;
@@ -156,8 +199,8 @@ fn world(address: &str, name: &str, blocks: &str, seconds: u64, o: WorldOptions)
     }
     if let Some(p) = &session.player {
         println!(
-            "player at ({:.3}, {:.3}, {:.3}), on ground: {}, velocity y {:.4}",
-            p.position.x, p.position.y, p.position.z, p.ground.on_ground, p.velocity.y
+            "player at ({:.3}, {:.3}, {:.3}), on ground: {}, velocity y {:.4}, in water: {}, swimming: {}, pose: {:?}",
+            p.position.x, p.position.y, p.position.z, p.ground.on_ground, p.velocity.y, p.was_touching_water, p.swimming, p.pose
         );
     }
     result?;

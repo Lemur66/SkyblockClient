@@ -7,6 +7,7 @@ pub const AIR: u8 = 1;
 pub const OCCLUDES: u8 = 2;
 pub const FLUID: u8 = 4;
 pub const SOLID_RENDER: u8 = 8;
+pub const ICE: u8 = 16;
 
 #[derive(serde::Deserialize)]
 struct Json {
@@ -18,7 +19,9 @@ struct Json {
     entities: Vec<(i32, String, f32, f32)>,
     #[serde(default)]
     items: Vec<(i32, String)>,
-    states: Vec<(usize, usize, u8, f32, f32, f32, f32)>,
+    #[serde(default)]
+    effects: Vec<(i32, String)>,
+    states: Vec<(usize, usize, u8, f32, f32, f32, f32, u8)>,
 }
 
 /// One attribute from the registry.
@@ -51,6 +54,8 @@ pub struct StateFacts {
     pub jump: f32,
     /// Block.getBounceRestitution (slime 1.0, beds 0.75).
     pub bounce: f32,
+    /// isFaceSturdy(FULL) per Direction ordinal (down, up, north, south, west, east).
+    pub sturdy: u8,
     /// Collision reaches outside its own block (fences, walls: 1.5 tall).
     pub large_collision: bool,
     pub climbable: bool,
@@ -76,6 +81,10 @@ pub struct BlockFacts {
     pub entities: Vec<Option<EntityTypeDef>>,
     /// Item names (`minecraft:diamond`), indexed by network id.
     pub items: Vec<String>,
+    /// Mob effect names (`minecraft:jump_boost`), indexed by network id.
+    pub effects: Vec<String>,
+    /// Each state's fluid (water, waterlogged, lava...), as vanilla's FluidState.
+    fluids: Vec<horizon_world::fluid::FluidState>,
 }
 
 /// Build a voxel shape from its boxes: the grid of every box edge, with the
@@ -139,7 +148,7 @@ impl BlockFacts {
         }
         let shapes: Vec<VoxelShape> = json.shapes.iter().map(|b| shape_from_boxes(b)).collect();
         let mut states = Vec::with_capacity(json.states.len());
-        for (id, &(collision, outline, flags, friction, speed, jump, bounce)) in json.states.iter().enumerate() {
+        for (id, &(collision, outline, flags, friction, speed, jump, bounce, sturdy)) in json.states.iter().enumerate() {
             if collision >= shapes.len() || outline >= shapes.len() {
                 return Err(format!("block_facts.json: state {id} names a missing shape"));
             }
@@ -155,6 +164,7 @@ impl BlockFacts {
                 speed,
                 jump,
                 bounce,
+                sturdy,
                 large_collision: large,
                 climbable: matches!(
                     name,
@@ -178,6 +188,7 @@ impl BlockFacts {
             speed: 1.0,
             jump: 1.0,
             bounce: 0.0,
+            sturdy: 0,
             large_collision: false,
             climbable: false,
             fence: false,
@@ -221,12 +232,42 @@ impl BlockFacts {
             }
             items[i] = name;
         }
-        Ok(Self { version: json.version, boxes: json.shapes, shapes, states, unknown, attributes, entities, items })
+        let fluids = (0..table.state_count())
+            .map(|id| {
+                let mut properties = horizon_world::chunk::BlockProperties::new();
+                for (k, v) in table.properties(id as StateId) {
+                    properties.insert(k.to_owned(), v.to_owned());
+                }
+                let state = horizon_world::chunk::BlockState {
+                    name: table.name(id as StateId).unwrap_or("minecraft:air").to_owned(),
+                    properties,
+                };
+                horizon_world::fluid::FluidState::from_block(&state).unwrap_or(horizon_world::fluid::FluidState::EMPTY)
+            })
+            .collect();
+        let mut effects: Vec<String> = Vec::new();
+        for (id, name) in json.effects {
+            let Ok(i) = usize::try_from(id) else { continue };
+            if i >= 4096 {
+                continue;
+            }
+            if effects.len() <= i {
+                effects.resize(i + 1, String::new());
+            }
+            effects[i] = name;
+        }
+        Ok(Self { version: json.version, boxes: json.shapes, shapes, states, unknown, attributes, entities, items, effects, fluids })
     }
 
     #[inline]
     pub fn get(&self, state: StateId) -> &StateFacts {
         self.states.get(usize::from(state)).unwrap_or(&self.unknown)
+    }
+
+    /// A state's fluid.
+    #[inline]
+    pub fn fluid(&self, state: StateId) -> horizon_world::fluid::FluidState {
+        self.fluids.get(usize::from(state)).copied().unwrap_or(horizon_world::fluid::FluidState::EMPTY)
     }
 
     /// A state's collision shape, block-local.

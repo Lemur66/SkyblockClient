@@ -72,6 +72,7 @@ struct View {
     menu: Option<Menu>,
     hotbar: Vec<Option<ItemView>>,
     selected: u8,
+    dead: bool,
 }
 
 /// What the window asks the network thread to do.
@@ -81,6 +82,7 @@ enum Action {
     UseItem,
     Select(u8),
     Command(String),
+    Respawn,
 }
 
 struct Shared {
@@ -239,6 +241,7 @@ fn run() -> Res<()> {
         typing: None,
         menu_open: false,
         hovered: None,
+        dead: false,
     };
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -278,6 +281,7 @@ fn network(
                 Action::UseItem => session.use_item(&mut c)?,
                 Action::Select(i) => session.select(&mut c, i)?,
                 Action::Command(cmd) => session.command(&mut c, &cmd)?,
+                Action::Respawn => session.respawn(&mut c)?,
             }
         }
         if session.level != level {
@@ -362,6 +366,7 @@ fn network(
             }
             v.hotbar = session.inventory.get(36..45).map(<[_]>::to_vec).unwrap_or_default();
             v.selected = session.selected;
+            v.dead = session.dead();
         }
     }
     session.finish()?;
@@ -407,6 +412,8 @@ struct App {
     menu_open: bool,
     /// The menu slot under the cursor last frame.
     hovered: Option<usize>,
+    /// The death screen is up.
+    dead: bool,
 }
 
 impl App {
@@ -502,7 +509,7 @@ impl App {
         }
         self.chat_shown = view.chat.len();
         // A menu opening frees the mouse; closing takes it back.
-        let open = view.menu.is_some();
+        let open = view.menu.is_some() || view.dead;
         if open != self.menu_open {
             self.menu_open = open;
             self.grab(!open);
@@ -558,7 +565,9 @@ impl App {
         let (w, h) = (gpu.config.width as f32, gpu.config.height as f32);
         let mut rects = Vec::new();
         self.hovered = None;
+        self.dead = view.dead;
         match &view.menu {
+            _ if view.dead => ui::death(&mut rects, &self.font, w, h),
             Some(m) => self.hovered = ui::menu(&mut rects, &self.font, m, w, h, self.cursor),
             None => ui::hud(&mut rects, &self.font, w, h, &view.hotbar, view.selected as usize, &view.chat, self.typing.as_deref()),
         }
@@ -669,7 +678,9 @@ impl ApplicationHandler for App {
                 self.cursor = (position.x as f32, position.y as f32);
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => {
-                if self.menu_open {
+                if self.dead {
+                    self.act(Action::Respawn);
+                } else if self.menu_open {
                     if let Some(slot) = self.hovered {
                         let shift = self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);
                         self.act(Action::Click { slot, right: button == MouseButton::Right, shift });

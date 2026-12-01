@@ -163,3 +163,15 @@ pub fn hud(
         y -= LINE;
     }
 }
+
+/// The death screen: click anywhere to respawn.
+pub fn death(out: &mut Vec<Rect>, font: &Font, width: f32, height: f32) {
+    rect(out, 0.0, 0.0, width, height, rgba(0x400000, 150));
+    let title = "You died";
+    let w = font.width(title, 5.0);
+    font.text(out, (width - w) / 2.0, height / 2.0 - 70.0, 5.0, title, rgba(0xffffff, 255));
+    let hint = "click to respawn";
+    let w = font.width(hint, SCALE);
+    rect(out, (width - w) / 2.0 - 16.0, height / 2.0 + 10.0, w + 32.0, 34.0, rgba(0x1d2638, 235));
+    font.text(out, (width - w) / 2.0, height / 2.0 + 20.0, SCALE, hint, rgba(0xffffff, 255));
+}

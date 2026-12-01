@@ -10,22 +10,37 @@ pub struct Conditions {
     pub enough_food: bool,
     pub may_fly: bool,
     pub flying: bool,
+    /// Entity.isInShallowWater: in water with the eyes out.
+    pub shallow_water: bool,
     pub slow_item: bool,
+    pub fall_flying: bool,
+    pub under_water: bool,
     pub moving_slowly: bool,
+    pub swimming: bool,
+    pub in_water: bool,
     pub on_ground: bool,
     pub horizontal_collision: bool,
     pub minor_horizontal_collision: bool,
 }
 
 impl Conditions {
-    fn possible(self) -> bool {
-        self.enough_food || self.may_fly
+    fn possible(self, allow_shallow_water: bool) -> bool {
+        (self.enough_food || self.may_fly) && (allow_shallow_water || !self.shallow_water)
     }
     fn can_start(self, forward: bool) -> bool {
-        !self.sprinting && forward && self.possible() && !self.slow_item && !self.moving_slowly
+        !self.sprinting
+            && forward
+            && self.possible(self.flying)
+            && !self.slow_item
+            && (!self.fall_flying || self.under_water)
+            && (!self.moving_slowly || self.under_water)
     }
-    fn should_stop(self, forward: bool) -> bool {
-        !self.possible() || !forward || (self.horizontal_collision && !self.minor_horizontal_collision)
+    fn should_stop(self, forward: bool, shift: bool) -> bool {
+        if self.swimming {
+            !self.possible(true) || !self.in_water || (!forward && !self.on_ground && !shift)
+        } else {
+            !self.possible(self.flying) || !forward || (self.horizontal_collision && !self.minor_horizontal_collision)
+        }
     }
 }
 
@@ -63,7 +78,7 @@ impl SprintState {
                 sprinting = true;
             }
         }
-        if sprinting && c.should_stop(forward) {
+        if sprinting && c.should_stop(forward, shift) {
             sprinting = false;
         }
         sprinting

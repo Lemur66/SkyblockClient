@@ -133,6 +133,7 @@ pub fn configure(c: &mut Connection, view_distance: i8) -> Res<Dynamic> {
                 &cfg::Serverbound::SelectKnownPacks(cfg::SelectKnownPacks { packs: vec![] }).encode(),
             )?,
             cfg::Clientbound::RegistryData(p) => registries.add(p),
+            cfg::Clientbound::UpdateTags(p) => registries.add_tags(&p),
             cfg::Clientbound::KeepAlive(p) => c.send(&cfg::Serverbound::KeepAlive(p).encode())?,
             cfg::Clientbound::Ping(p) => c.send(&cfg::Serverbound::Pong(p).encode())?,
             cfg::Clientbound::CodeOfConduct(_) => {

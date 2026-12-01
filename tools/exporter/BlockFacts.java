@@ -78,11 +78,18 @@ public final class BlockFacts {
             int flags = (s.isAir() ? 1 : 0)
                 | (s.canOcclude() ? 2 : 0)
                 | (!s.getFluidState().isEmpty() ? 4 : 0)
-                | (s.isSolidRender() ? 8 : 0);
+                | (s.isSolidRender() ? 8 : 0)
+                | (block instanceof net.minecraft.world.level.block.IceBlock ? 16 : 0);
+            // isFaceSturdy(FULL) per Direction ordinal (down, up, north, south, west, east).
+            int sturdy = 0;
+            for (net.minecraft.core.Direction d : net.minecraft.core.Direction.values()) {
+                if (s.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, d)) sturdy |= 1 << d.ordinal();
+            }
             if (id > 0) states.append(",\n");
             states.append('[').append(collision).append(',').append(outline).append(',').append(flags)
                 .append(',').append(block.getFriction()).append(',').append(block.getSpeedFactor())
-                .append(',').append(block.getJumpFactor()).append(',').append(block.getBounceRestitution()).append(']');
+                .append(',').append(block.getJumpFactor()).append(',').append(block.getBounceRestitution())
+                .append(',').append(sturdy).append(']');
         }
         // The attribute registry in network id order, with the player's base
         // value for each attribute it has (UpdateAttributes names attributes
@@ -118,17 +125,27 @@ public final class BlockFacts {
             items.append('[').append(BuiltInRegistries.ITEM.getId(item)).append(",\"")
                 .append(BuiltInRegistries.ITEM.getKey(item)).append("\"]");
         }
+        // Mob effects in network id order (the effect packets name them by id).
+        StringBuilder effects = new StringBuilder();
+        int ef = 0;
+        for (net.minecraft.world.effect.MobEffect effect : BuiltInRegistries.MOB_EFFECT) {
+            if (ef++ > 0) effects.append(',');
+            effects.append('[').append(BuiltInRegistries.MOB_EFFECT.getId(effect)).append(",\"")
+                .append(BuiltInRegistries.MOB_EFFECT.getKey(effect)).append("\"]");
+        }
         try (BufferedWriter w = Files.newBufferedWriter(Path.of(args[0]), StandardCharsets.UTF_8)) {
             w.write("{\"format\":1,\"version\":\"");
             w.write(SharedConstants.getCurrentVersion().name());
-            w.write("\",\n\"state_fields\":[\"collision\",\"outline\",\"flags\",\"friction\",\"speed\",\"jump\",\"bounce\"],");
-            w.write("\n\"flags\":{\"air\":1,\"occludes\":2,\"fluid\":4,\"solid_render\":8},\n\"shapes\":[\n");
+            w.write("\",\n\"state_fields\":[\"collision\",\"outline\",\"flags\",\"friction\",\"speed\",\"jump\",\"bounce\",\"sturdy\"],");
+            w.write("\n\"flags\":{\"air\":1,\"occludes\":2,\"fluid\":4,\"solid_render\":8,\"ice\":16},\n\"shapes\":[\n");
             w.write(String.join(",\n", SHAPE_LIST));
             w.write("],\n\"attribute_fields\":[\"id\",\"name\",\"default\",\"min\",\"max\",\"player_base\"],");
             w.write("\n\"attributes\":[\n");
             w.write(attributes.toString());
             w.write("],\n\"entity_fields\":[\"id\",\"name\",\"width\",\"height\"],\n\"entities\":[\n");
             w.write(entities.toString());
+            w.write("],\n\"effects\":[");
+            w.write(effects.toString());
             w.write("],\n\"items\":[");
             w.write(items.toString());
             w.write("],\n\"states\":[\n");

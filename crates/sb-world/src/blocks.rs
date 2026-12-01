@@ -170,6 +170,15 @@ impl BlockTable {
         h
     }
 
+    /// Every property of a state, as (name, value).
+    pub fn properties(&self, state: StateId) -> impl Iterator<Item = (&str, &str)> {
+        self.state_props
+            .get(usize::from(state))
+            .into_iter()
+            .flat_map(|p| p.iter())
+            .map(|&(k, v)| (&*self.strings[usize::from(k)], &*self.strings[usize::from(v)]))
+    }
+
     /// Air, cave air and void air.
     pub fn is_air(&self, state: StateId) -> bool {
         matches!(

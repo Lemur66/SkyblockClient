@@ -16,7 +16,9 @@ pub mod input;
 pub mod player;
 pub mod sprint;
 pub mod sync;
+pub mod tags;
 
 pub use facts::BlockFacts;
 pub use player::{Keys, Player};
 pub use sync::PositionSender;
+pub use tags::BlockTags;

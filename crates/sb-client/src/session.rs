@@ -12,7 +12,7 @@ use horizon_protocol::{
     registry::{Dynamic, ceil_log2},
     text::{self, Language},
 };
-use sb_physics::{BlockFacts, Keys, Player, PositionSender};
+use sb_physics::{BlockFacts, BlockTags, Keys, Player, PositionSender};
 use sb_world::{BlockTable, World, store::Store, trace::Trace};
 use std::{
     path::PathBuf,
@@ -49,6 +49,8 @@ pub struct Session<'a> {
     pub blocks: Option<(&'a BlockTable, Option<&'a BlockFacts>)>,
     pub world: Option<World>,
     pub player: Option<Player>,
+    /// Block tags as the server sent them (movement rules).
+    pub tags: Option<BlockTags>,
     /// Remembered chunks on disk: (root folder, server key).
     pub cache: Option<(PathBuf, String)>,
     store: Option<Store>,
@@ -65,6 +67,11 @@ pub struct Session<'a> {
     inventory_state: i32,
     /// Selected hotbar slot (0-8).
     pub selected: u8,
+    /// The player's health; at 0 the player is dead until it respawns.
+    pub health: f32,
+    /// Respawn by itself when dead (the command-line client).
+    pub auto_respawn: bool,
+    respawn_sent: bool,
     sequence: i32,
     /// Every other entity the server told us about, by id.
     pub entities: std::collections::HashMap<i32, Entity>,
@@ -83,11 +90,13 @@ pub struct Session<'a> {
 impl<'a> Session<'a> {
     pub fn new(registries: Dynamic, blocks: Option<(&'a BlockTable, Option<&'a BlockFacts>)>) -> Self {
         let biome_bits = ceil_log2(registries.len("minecraft:worldgen/biome"));
+        let tags = blocks.map(|(table, _)| BlockTags::new(table, |tag| registries.tag("minecraft:block", tag)));
         Self {
             registries,
             blocks,
             world: None,
             player: None,
+            tags,
             cache: None,
             store: None,
             last_save: Instant::now(),
@@ -100,6 +109,9 @@ impl<'a> Session<'a> {
             inventory: vec![None; 46],
             inventory_state: 0,
             selected: 0,
+            health: 20.0,
+            auto_respawn: false,
+            respawn_sent: false,
             sequence: 0,
             sender: PositionSender::default(),
             loaded_sent: false,
@@ -164,6 +176,7 @@ impl<'a> Session<'a> {
                 self.new_level(p.spawn.dimension_type, &p.spawn.dimension)?;
                 let mut player = Player::new(p.player_id);
                 player.game_mode = p.spawn.game_type;
+                player.fast_lava = p.spawn.dimension == "minecraft:the_nether";
                 self.player = Some(player);
                 self.sender = PositionSender::default();
                 self.loaded_sent = false;
@@ -173,6 +186,7 @@ impl<'a> Session<'a> {
                 if let Some(old) = self.player.take() {
                     let mut player = Player::new(old.entity_id);
                     player.game_mode = p.spawn.game_type;
+                    player.fast_lava = p.spawn.dimension == "minecraft:the_nether";
                     self.player = Some(player);
                 }
                 self.loaded_sent = false;
@@ -224,9 +238,28 @@ impl<'a> Session<'a> {
                     }
                 }
             }
+            play::Clientbound::UpdateMobEffect(p) => {
+                let name = self.effect_name(p.effect);
+                if let Some(player) = self.player.as_mut().filter(|pl| pl.entity_id == p.id) {
+                    player.effects.set(name, Some(p.amplifier));
+                }
+            }
+            play::Clientbound::RemoveMobEffect(p) => {
+                let name = self.effect_name(p.effect);
+                if let Some(player) = self.player.as_mut().filter(|pl| pl.entity_id == p.id) {
+                    player.effects.set(name, None);
+                }
+            }
             play::Clientbound::SetHealth(p) => {
                 if let Some(player) = &mut self.player {
                     player.food = p.food;
+                }
+                self.health = p.health;
+                if !self.dead() {
+                    self.respawn_sent = false;
+                } else if self.auto_respawn && !self.respawn_sent {
+                    println!("died; respawning");
+                    self.respawn(c)?;
                 }
             }
             // ClientboundGameEventPacket 3: the game mode changed.
@@ -403,9 +436,9 @@ impl<'a> Session<'a> {
             self.loaded_sent = true;
             c.send(&play::Serverbound::PlayerLoaded(Empty).encode())?;
         }
-        if self.loaded_sent {
-            if let Some((_, Some(facts))) = self.blocks {
-                player.tick(keys, world, facts)?;
+        if self.loaded_sent && self.health > 0.0 {
+            if let (Some((_, Some(facts))), Some(tags)) = (self.blocks, &self.tags) {
+                player.tick(keys, world, facts, tags)?;
             }
             let p = &*player;
             let at = [p.position.x, p.position.y, p.position.z];
@@ -423,6 +456,13 @@ impl<'a> Session<'a> {
         }
         c.send(&play::Serverbound::ClientTickEnd(Empty).encode())?;
         Ok(())
+    }
+
+    fn effect_name(&self, id: i32) -> &'a str {
+        match self.blocks {
+            Some((_, Some(facts))) => facts.effects.get(id as usize).map_or("", String::as_str),
+            _ => "",
+        }
     }
 
     fn item_names(&self) -> &'a [String] {
@@ -452,6 +492,20 @@ impl<'a> Session<'a> {
             })
             .encode(),
         )?;
+        Ok(())
+    }
+
+    pub fn dead(&self) -> bool {
+        self.health <= 0.0
+    }
+
+    /// The death screen's Respawn (ServerboundClientCommandPacket PERFORM_RESPAWN).
+    pub fn respawn(&mut self, c: &mut Connection) -> Res<()> {
+        if self.respawn_sent {
+            return Ok(());
+        }
+        self.respawn_sent = true;
+        c.send(&play::Serverbound::ClientCommand(play::ClientCommand { action: 0 }).encode())?;
         Ok(())
     }
 
