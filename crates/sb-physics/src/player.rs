@@ -125,6 +125,10 @@ pub struct Effects {
     pub levitation: Option<i32>,
     pub slow_falling: bool,
     pub dolphins_grace: bool,
+    /// Mining speed: haste, conduit power, mining fatigue.
+    pub haste: Option<i32>,
+    pub conduit_power: Option<i32>,
+    pub mining_fatigue: Option<i32>,
 }
 
 impl Effects {
@@ -135,6 +139,9 @@ impl Effects {
             "minecraft:levitation" => self.levitation = amplifier,
             "minecraft:slow_falling" => self.slow_falling = amplifier.is_some(),
             "minecraft:dolphins_grace" => self.dolphins_grace = amplifier.is_some(),
+            "minecraft:haste" => self.haste = amplifier,
+            "minecraft:conduit_power" => self.conduit_power = amplifier,
+            "minecraft:mining_fatigue" => self.mining_fatigue = amplifier,
             _ => {}
         }
     }

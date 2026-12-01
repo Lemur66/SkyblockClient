@@ -11,7 +11,7 @@ struct Camera {
 struct EntityBox {
     // xyz: feet position relative to the camera, w: yaw in radians.
     pos_yaw: vec4<f32>,
-    // x: width, y: height, z: colour (RGBA8 bits), w: unused.
+    // x: width, y: height, z: colour (RGBA8 bits), w: depth (0: the width).
     size_color: vec4<f32>,
 };
 
@@ -42,7 +42,8 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> Out {
     let corner = INDEX[vi];
     let unit = vec3<f32>(f32(corner & 1u), f32((corner >> 1u) & 1u), f32((corner >> 2u) & 1u));
     let w = b.size_color.x;
-    let local = vec3<f32>((unit.x - 0.5) * w, unit.y * b.size_color.y, (unit.z - 0.5) * w);
+    let d = select(w, b.size_color.w, b.size_color.w > 0.0);
+    let local = vec3<f32>((unit.x - 0.5) * w, unit.y * b.size_color.y, (unit.z - 0.5) * d);
     let s = sin(b.pos_yaw.w);
     let c = cos(b.pos_yaw.w);
     let rotated = vec3<f32>(local.x * c - local.z * s, local.y, local.x * s + local.z * c);

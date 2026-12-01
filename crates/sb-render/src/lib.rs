@@ -193,6 +193,8 @@ pub struct EntityBox {
     pub height: f32,
     pub yaw: f32,
     pub color: u32,
+    /// Size along Z before turning; 0: the same as `width` (a square base).
+    pub depth: f32,
 }
 
 #[repr(C)]
@@ -746,7 +748,7 @@ impl Renderer {
                 let yaw = -e.yaw.to_radians();
                 EntityGpu {
                     pos_yaw: [rel.x, rel.y, rel.z, yaw],
-                    size_color: [e.width, e.height, f32::from_bits(e.color), 0.0],
+                    size_color: [e.width, e.height, f32::from_bits(e.color), e.depth],
                 }
             })
             .collect();

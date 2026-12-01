@@ -8,11 +8,11 @@
 //! drives through their traits. Input shaping, sprint rules and the position
 //! packets are ported from Horizon's client (LGPL-3.0-or-later, see NOTICE.md).
 //!
-//! Not modelled yet: fluids (swimming), climbing animation details, elytra,
-//! riding, status effects, entity collisions, item use slowdown.
+//! Not modelled yet: elytra, riding, entity collisions, item use slowdown.
 
 pub mod facts;
 pub mod input;
+pub mod mining;
 pub mod player;
 pub mod sprint;
 pub mod sync;

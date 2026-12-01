@@ -17,7 +17,7 @@
 //! only stays connected.
 
 use horizon_protocol::{PROTOCOL_VERSION, connection::Connection, server_status, servers::parse_address};
-use sb_client::{Identity, Res, Session, configure, login, stay};
+use sb_client::{Identity, Res, Session, Step, configure, login, stay};
 use sb_physics::{BlockFacts, Keys};
 use sb_world::BlockTable;
 use std::time::Duration;
@@ -111,7 +111,7 @@ fn connect(
     view_distance: i8,
 ) -> Res<(Connection, horizon_protocol::registry::Dynamic)> {
     let (host, port) = parse_address(address).ok_or("bad address")?;
-    let mut c = Connection::connect(&host, port, Duration::from_secs(5))?;
+    let mut c = sb_client::connect(&host, port, Duration::from_secs(10))?;
     c.reader.set_read_timeout(Some(Duration::from_secs(30)))?;
     let name = login(&mut c, &host, port, who)?;
     println!("logged in as {name}");
@@ -121,10 +121,10 @@ fn connect(
 }
 
 fn play(address: &str, who: &Identity, seconds: u64) -> Res<()> {
-    let (mut c, registries) = connect(address, who, 12)?;
+    let (c, registries) = connect(address, who, 12)?;
     let mut session = Session::new(registries, None);
     session.auto_respawn = true;
-    stay(&mut c, &mut session, seconds, |_| Keys::default())?;
+    stay(c, &mut session, seconds, |_| Step::default())?;
     Ok(())
 }
 
@@ -141,14 +141,22 @@ struct WorldOptions<'a> {
 }
 
 /// Parse `keys:ticks,...`; keys joined by `+` from forward, back, left,
-/// right, jump, shift, sprint, none.
-fn parse_script(script: &str) -> Res<Vec<(Keys, u64)>> {
+/// right, jump, shift, sprint, attack, use (mouse buttons, pressed on the
+/// step's first tick and held), down / ahead / pitchN (look at the feet,
+/// ahead, N degrees down), none.
+fn parse_script(script: &str) -> Res<Vec<(Step, u64)>> {
     let mut out = Vec::new();
     for part in script.split(',').filter(|p| !p.is_empty()) {
         let (keys, ticks) = part.split_once(':').ok_or("script parts are keys:ticks")?;
-        let mut k = Keys::default();
+        let mut step = Step::default();
+        let k = &mut step.keys;
         for key in keys.split('+') {
             match key {
+                "attack" => step.buttons.attack = true,
+                "use" => step.buttons.use_held = true,
+                "down" => step.pitch = Some(90.0),
+                "ahead" => step.pitch = Some(0.0),
+                look if look.starts_with("pitch") => step.pitch = Some(look[5..].parse()?),
                 "forward" => k.forward = true,
                 "back" => k.backward = true,
                 "left" => k.left = true,
@@ -160,7 +168,7 @@ fn parse_script(script: &str) -> Res<Vec<(Keys, u64)>> {
                 other => return Err(format!("unknown key {other}").into()),
             }
         }
-        out.push((k, ticks.parse()?));
+        out.push((step, ticks.parse()?));
     }
     Ok(out)
 }
@@ -172,25 +180,31 @@ fn world(address: &str, name: &str, blocks: &str, seconds: u64, o: WorldOptions)
         Some(path) => Some(BlockFacts::from_json(&std::fs::read(path)?, &table)?),
         None => None,
     };
-    let (mut c, registries) = connect(address, &Identity::Offline(name), o.view_distance)?;
+    let (c, registries) = connect(address, &Identity::Offline(name), o.view_distance)?;
     let mut session = Session::new(registries, Some((&table, facts.as_ref())));
     session.auto_respawn = true;
     session.recording = o.record.is_some();
     session.cache = o.cache.map(|dir| (std::path::PathBuf::from(dir), address.to_owned()));
     let walk = o.walk;
     let script = o.script.map(parse_script).transpose()?;
-    let result = stay(&mut c, &mut session, seconds, |tick| match &script {
+    let result = stay(c, &mut session, seconds, |tick| match &script {
         Some(steps) => {
             let mut t = tick;
-            for &(k, n) in steps {
+            for &(step, n) in steps {
                 if t < n {
-                    return k;
+                    let mut step = step;
+                    // A button is pressed on the step's first tick, then held.
+                    if t == 0 {
+                        step.buttons.attack_presses = u8::from(step.buttons.attack);
+                        step.buttons.use_presses = u8::from(step.buttons.use_held);
+                    }
+                    return step;
                 }
                 t -= n;
             }
-            Keys::default()
+            Step::default()
         }
-        None => Keys { forward: tick < walk, ..Keys::default() },
+        None => Step { keys: Keys { forward: tick < walk, ..Keys::default() }, ..Step::default() },
     });
     if let (Some(path), Some(trace)) = (o.record, &session.record) {
         let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);

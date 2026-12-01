@@ -7,7 +7,7 @@ use crate::{
 };
 use horizon_core::geometry::Vec3;
 use horizon_protocol::{
-    connection::Connection,
+    connection::ConnWriter,
     packets::{Empty, configuration as cfg, play},
     registry::{Dynamic, ceil_log2},
     text::{self, Language},
@@ -64,7 +64,11 @@ pub struct Session<'a> {
     pub menu: Option<Menu>,
     /// The player's inventory (container 0): 46 slots, hotbar at 36-44.
     pub inventory: Vec<Option<ItemView>>,
+    /// The same slots as the server sent them (components, for tools).
+    pub(crate) inventory_raw: Vec<Option<horizon_protocol::item::Stack>>,
     inventory_state: i32,
+    /// Breaking and using blocks.
+    pub interaction: crate::interact::Interaction,
     /// Selected hotbar slot (0-8).
     pub selected: u8,
     /// The player's health; at 0 the player is dead until it respawns.
@@ -72,7 +76,7 @@ pub struct Session<'a> {
     /// Respawn by itself when dead (the command-line client).
     pub auto_respawn: bool,
     respawn_sent: bool,
-    sequence: i32,
+    pub(crate) sequence: i32,
     /// Every other entity the server told us about, by id.
     pub entities: std::collections::HashMap<i32, Entity>,
     sender: PositionSender,
@@ -107,7 +111,9 @@ impl<'a> Session<'a> {
             entities: std::collections::HashMap::new(),
             menu: None,
             inventory: vec![None; 46],
+            inventory_raw: vec![None; 46],
             inventory_state: 0,
+            interaction: Default::default(),
             selected: 0,
             health: 20.0,
             auto_respawn: false,
@@ -158,7 +164,7 @@ impl<'a> Session<'a> {
     }
 
     /// Handle one clientbound play packet.
-    pub fn handle(&mut self, c: &mut Connection, id: i32, payload: &[u8]) -> Res<()> {
+    pub fn handle(&mut self, c: &mut ConnWriter, id: i32, payload: &[u8]) -> Res<()> {
         self.stats.packets += 1;
         if let Some(t) = &mut self.record {
             t.push(self.start.elapsed().as_millis() as u32, id, payload);
@@ -335,6 +341,23 @@ impl<'a> Session<'a> {
                     }
                 }
             }
+            // ClientboundSetPlayerInventoryPacket: Inventory indices (hotbar
+            // 0-8, main 9-35, armour 36-39, offhand 40) into menu slots.
+            play::Clientbound::SetPlayerInventory(p) => {
+                let slot = match p.slot {
+                    0..=8 => Some(36 + p.slot as usize),
+                    9..=35 => Some(p.slot as usize),
+                    36..=39 => Some(8 - (p.slot as usize - 36)),
+                    40 => Some(45),
+                    _ => None,
+                };
+                if let Some(slot) = slot {
+                    let names = self.item_names();
+                    self.inventory[slot] = p.item.as_ref().map(|s| ItemView::of(s, names));
+                    self.inventory_raw[slot].clone_from(&p.item);
+                }
+            }
+            play::Clientbound::BlockChangedAck(p) => self.acknowledge(p.sequence),
             play::Clientbound::OpenScreen(p) => {
                 self.menu = Some(Menu {
                     container: p.container,
@@ -350,6 +373,8 @@ impl<'a> Session<'a> {
                 if p.container == 0 {
                     self.inventory = views;
                     self.inventory.resize(46, None);
+                    self.inventory_raw = p.items.clone();
+                    self.inventory_raw.resize(46, None);
                     self.inventory_state = p.state;
                 } else if let Some(m) = self.menu.as_mut().filter(|m| m.container == p.container) {
                     m.slots = views;
@@ -364,6 +389,9 @@ impl<'a> Session<'a> {
                 if p.container == 0 {
                     if let Some(s) = self.inventory.get_mut(slot) {
                         *s = view;
+                    }
+                    if let Some(s) = self.inventory_raw.get_mut(slot) {
+                        s.clone_from(&p.item);
                     }
                     self.inventory_state = p.state;
                 } else if let Some(m) = self.menu.as_mut().filter(|m| m.container == p.container) {
@@ -406,6 +434,12 @@ impl<'a> Session<'a> {
         }
         if let Some(w) = &mut self.world {
             w.apply(&packet)?;
+            if !self.interaction_predicted_empty()
+                && matches!(packet, play::Clientbound::BlockUpdate(_) | play::Clientbound::SectionBlocksUpdate(_))
+            {
+                self.keep_predictions();
+            }
+            let Some(w) = &mut self.world else { return Ok(()) };
             if let Some(s) = &self.store
                 && self.last_save.elapsed() >= Duration::from_secs(10)
             {
@@ -418,7 +452,7 @@ impl<'a> Session<'a> {
 
     /// One client tick (Minecraft.tick): the player moves, the server hears
     /// about it, and the tick ends with ClientTickEnd.
-    pub fn tick(&mut self, c: &mut Connection, keys: Keys) -> Res<()> {
+    pub fn tick(&mut self, c: &mut ConnWriter, keys: Keys) -> Res<()> {
         for e in self.entities.values_mut() {
             e.previous = e.position;
         }
@@ -475,7 +509,7 @@ impl<'a> Session<'a> {
     /// Click a slot of the open menu (ServerboundContainerClickPacket).
     /// Like vanilla, the client predicts a pickup: the slot empties and the
     /// item goes to the cursor; the server corrects whatever it disagrees with.
-    pub fn click(&mut self, c: &mut Connection, slot: usize, right: bool, shift: bool) -> Res<()> {
+    pub fn click(&mut self, c: &mut ConnWriter, slot: usize, right: bool, shift: bool) -> Res<()> {
         let Some(m) = &self.menu else { return Ok(()) };
         let stack = m.raw.get(slot).cloned().flatten();
         let hashed = stack.as_ref().map(horizon_protocol::item::Hashed::of);
@@ -500,7 +534,7 @@ impl<'a> Session<'a> {
     }
 
     /// The death screen's Respawn (ServerboundClientCommandPacket PERFORM_RESPAWN).
-    pub fn respawn(&mut self, c: &mut Connection) -> Res<()> {
+    pub fn respawn(&mut self, c: &mut ConnWriter) -> Res<()> {
         if self.respawn_sent {
             return Ok(());
         }
@@ -510,7 +544,7 @@ impl<'a> Session<'a> {
     }
 
     /// Close the open menu (ServerboundContainerClosePacket).
-    pub fn close_menu(&mut self, c: &mut Connection) -> Res<()> {
+    pub fn close_menu(&mut self, c: &mut ConnWriter) -> Res<()> {
         if let Some(m) = self.menu.take() {
             c.send(&play::Serverbound::ContainerClose(play::ContainerClose { container: m.container }).encode())?;
         }
@@ -518,7 +552,7 @@ impl<'a> Session<'a> {
     }
 
     /// Use the held item (right click in the air): SkyBlock's menu star.
-    pub fn use_item(&mut self, c: &mut Connection) -> Res<()> {
+    pub fn use_item(&mut self, c: &mut ConnWriter) -> Res<()> {
         let Some(p) = &self.player else { return Ok(()) };
         self.sequence += 1;
         c.send(
@@ -529,7 +563,7 @@ impl<'a> Session<'a> {
     }
 
     /// Select a hotbar slot (0-8).
-    pub fn select(&mut self, c: &mut Connection, slot: u8) -> Res<()> {
+    pub fn select(&mut self, c: &mut ConnWriter, slot: u8) -> Res<()> {
         let slot = slot.min(8);
         if slot != self.selected {
             self.selected = slot;
@@ -539,7 +573,7 @@ impl<'a> Session<'a> {
     }
 
     /// Run a command (without the leading slash).
-    pub fn command(&mut self, c: &mut Connection, command: &str) -> Res<()> {
+    pub fn command(&mut self, c: &mut ConnWriter, command: &str) -> Res<()> {
         let command = command.trim().trim_start_matches('/');
         if !command.is_empty() {
             c.send(&play::Serverbound::ChatCommand(play::ChatCommand { command: command.into() }).encode())?;

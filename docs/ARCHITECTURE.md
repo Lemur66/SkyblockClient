@@ -89,7 +89,11 @@ Frame rates must be measured on real hardware: run the viewer.
 7. Physics gaps (done: fluids and swimming, climbing, poses and crawling,
    effects, slowing blocks; tested against the official server with
    allow-flight off, positions matching and no corrections)
-8. Next: textures in our own art style, entity models, Hypixel island
-   detection for the chunk cache. Not modelled yet: elytra, riding,
+8. Breaking and placing blocks (done: vanilla's mining speed with tools,
+   efficiency, haste, fatigue, water and air; creative instant breaks; the
+   crosshair target outlined; right click uses blocks and places; tested on
+   the official server)
+9. Next: textures in our own art style, entity models, Hypixel island
+   detection for the chunk cache, attacking entities. Not modelled yet: elytra, riding,
    riptide, bubble columns, honey wall sliding, scaffolding descent, the
    world border, other entities' collision boxes (boats, shulkers)

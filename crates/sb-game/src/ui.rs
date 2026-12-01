@@ -175,3 +175,11 @@ pub fn death(out: &mut Vec<Rect>, font: &Font, width: f32, height: f32) {
     rect(out, (width - w) / 2.0 - 16.0, height / 2.0 + 10.0, w + 32.0, 34.0, rgba(0x1d2638, 235));
     font.text(out, (width - w) / 2.0, height / 2.0 + 20.0, SCALE, hint, rgba(0xffffff, 255));
 }
+
+/// How far the block being broken is: a bar under the crosshair.
+pub fn breaking(out: &mut Vec<Rect>, width: f32, height: f32, progress: f32) {
+    let (w, h) = (60.0, 5.0);
+    let (x, y) = ((width - w) / 2.0, height / 2.0 + 18.0);
+    rect(out, x - 1.0, y - 1.0, w + 2.0, h + 2.0, rgba(0x000000, 160));
+    rect(out, x, y, w * progress.clamp(0.0, 1.0), h, rgba(0xf0c040, 230));
+}

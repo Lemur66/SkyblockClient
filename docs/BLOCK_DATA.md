@@ -7,7 +7,7 @@ server jar) and are never committed or shipped.
 | File | Made by | Holds |
 |---|---|---|
 | `blocks.json` | Mojang's data generator | every block state's id, block name and properties |
-| `block_facts.json` | `tools/exporter/BlockFacts.java` | collision and outline shapes, occlusion, fluid flag, friction, speed, jump and bounce factors; the attribute registry with the player's base values |
+| `block_facts.json` | `tools/exporter/BlockFacts.java` | collision and outline shapes, occlusion, fluid flag, friction, speed, jump and bounce factors; hardness, whether a block needs the right tool and whether it reacts to right clicks; the attribute registry with the player's base values; items with the block each places and its default tool rules |
 
 ## Making them
 

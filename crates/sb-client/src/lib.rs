@@ -2,14 +2,17 @@
 
 use horizon_protocol::{
     PROTOCOL_VERSION,
-    connection::Connection,
+    connection::{ConnWriter, Connection},
     crypto,
     packets::{Empty, configuration as cfg, handshake, login},
     registry::Dynamic,
     rsa::RsaPublicKey,
     text::{self, Language},
 };
-use std::time::{Duration, Instant};
+use std::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -151,26 +154,121 @@ pub fn configure(c: &mut Connection, view_distance: i8) -> Res<Dynamic> {
     }
 }
 
+pub mod interact;
 pub mod menu;
 pub mod session;
+pub use interact::Buttons;
 pub use session::{PlayStats, Session};
+
+/// Connect to `host:port`, IPv4 addresses first, giving up after `timeout`.
+///
+/// Each address is tried with a plain blocking connect on a thread of its
+/// own, rather than std's `connect_timeout`, which on some Windows setups
+/// fails with error 997 ("overlapped I/O operation is in progress").
+pub fn connect(host: &str, port: u16, timeout: Duration) -> Res<Connection> {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let mut addrs: Vec<_> = (host, port).to_socket_addrs().map_err(|e| format!("unknown server {host}: {e}"))?.collect();
+    addrs.sort_by_key(std::net::SocketAddr::is_ipv6);
+    if addrs.is_empty() {
+        return Err(format!("unknown server {host}").into());
+    }
+    let (tx, rx) = mpsc::channel();
+    for addr in addrs.iter().copied() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send((addr, TcpStream::connect(addr)));
+        });
+    }
+    drop(tx);
+    let deadline = Instant::now() + timeout;
+    let mut errors = Vec::new();
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok((_, Ok(stream))) => return Ok(Connection::from_stream(stream)?),
+            Ok((addr, Err(e))) => errors.push(format!("{addr}: {e}")),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                errors.push(format!("no answer within {} s", timeout.as_secs()));
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    Err(format!("could not connect to {host}:{port} ({}). Is the server running?", errors.join("; ")).into())
+}
+
+/// What the server sends, read on a thread of its own with blocking reads.
+///
+/// No read timeouts once in play: on Windows a receive that times out leaves
+/// the socket in an indeterminate state (Microsoft's documentation for
+/// `SO_RCVTIMEO`), and some setups then fail reads with error 997.
+pub struct Incoming(mpsc::Receiver<horizon_protocol::Result<(i32, Vec<u8>)>>);
+
+impl Incoming {
+    /// The next packet, waiting at most `wait`; `None` if none came.
+    pub fn next(&self, wait: Duration) -> Res<Option<(i32, Vec<u8>)>> {
+        match self.0.recv_timeout(wait) {
+            Ok(packet) => Ok(Some(packet?)),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err("the connection closed".into()),
+        }
+    }
+
+    /// The next packet if one is waiting.
+    pub fn try_next(&self) -> Res<Option<(i32, Vec<u8>)>> {
+        match self.0.try_recv() {
+            Ok(packet) => Ok(Some(packet?)),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => Err("the connection closed".into()),
+        }
+    }
+}
+
+/// Split a connection in play into a reading thread and the writer.
+pub fn split(c: Connection) -> Res<(Incoming, ConnWriter)> {
+    let (mut reader, writer) = c.split();
+    reader.set_read_timeout(None)?;
+    let (tx, rx) = mpsc::sync_channel(4096);
+    std::thread::Builder::new().name("net-read".into()).spawn(move || {
+        loop {
+            let packet = reader.recv();
+            let failed = packet.is_err();
+            if tx.send(packet).is_err() || failed {
+                break;
+            }
+        }
+    })?;
+    Ok((Incoming(rx), writer))
+}
 
 /// Stay in play for `seconds`: handle packets, and tick the player 20
 /// times a second with `keys` (no input: stands still, but falls).
-pub fn stay(c: &mut Connection, session: &mut Session<'_>, seconds: u64, keys: impl Fn(u64) -> sb_physics::Keys) -> Res<()> {
-    c.reader.set_read_timeout(Some(Duration::from_millis(5)))?;
+/// One tick of scripted input for [`stay`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Step {
+    pub keys: sb_physics::Keys,
+    pub buttons: Buttons,
+    /// Look this way (degrees) before the tick.
+    pub pitch: Option<f32>,
+}
+
+pub fn stay(c: Connection, session: &mut Session<'_>, seconds: u64, input: impl Fn(u64) -> Step) -> Res<()> {
+    let (incoming, mut c) = split(c)?;
     let start = Instant::now();
     let tick = Duration::from_millis(50);
     let mut next = start + tick;
     let mut ticks = 0u64;
     while start.elapsed() < Duration::from_secs(seconds) {
-        match c.recv() {
-            Ok((id, payload)) => session.handle(c, id, &payload)?,
-            Err(e) if e.is_timed_out() => {}
-            Err(e) => return Err(e.into()),
+        let wait = next.saturating_duration_since(Instant::now());
+        if let Some((id, payload)) = incoming.next(wait)? {
+            session.handle(&mut c, id, &payload)?;
         }
         while Instant::now() >= next {
-            session.tick(c, keys(ticks))?;
+            let step = input(ticks);
+            if let (Some(pitch), Some(p)) = (step.pitch, session.player.as_mut()) {
+                p.pitch = pitch;
+            }
+            session.interact(&mut c, step.buttons)?;
+            session.tick(&mut c, step.keys)?;
             ticks += 1;
             next += tick;
         }

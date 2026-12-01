@@ -17,8 +17,12 @@ struct Json {
     attributes: Vec<(i32, String, f64, f64, f64, Option<f64>)>,
     #[serde(default)]
     entities: Vec<(i32, String, f32, f32)>,
+    /// `[id, name]`, or `[id, name, places, tool]` from newer exporters.
     #[serde(default)]
-    items: Vec<(i32, String)>,
+    items: Vec<serde_json::Value>,
+    /// Per state: hardness, needs the right tool (0/1), handles right clicks (0/1).
+    #[serde(default)]
+    breaking: Vec<(f32, u8, u8)>,
     #[serde(default)]
     effects: Vec<(i32, String)>,
     states: Vec<(usize, usize, u8, f32, f32, f32, f32, u8)>,
@@ -66,6 +70,12 @@ pub struct StateFacts {
     pub bubble_column: bool,
     pub scaffolding: bool,
     pub moving_piston: bool,
+    /// BlockState.getDestroySpeed (-1: unbreakable; NaN: not exported).
+    pub hardness: f32,
+    /// requiresCorrectToolForDrops.
+    pub needs_tool: bool,
+    /// The block reacts to right clicks (it overrides useWithoutItem or useItemOn).
+    pub interactive: bool,
 }
 
 pub struct BlockFacts {
@@ -81,6 +91,10 @@ pub struct BlockFacts {
     pub entities: Vec<Option<EntityTypeDef>>,
     /// Item names (`minecraft:diamond`), indexed by network id.
     pub items: Vec<String>,
+    /// The block each item places (`minecraft:stone`), by item network id.
+    pub item_blocks: Vec<Option<String>>,
+    /// Each item's default `tool` component, by item network id.
+    pub item_tools: Vec<Option<crate::mining::Tool>>,
     /// Mob effect names (`minecraft:jump_boost`), indexed by network id.
     pub effects: Vec<String>,
     /// Each state's fluid (water, waterlogged, lava...), as vanilla's FluidState.
@@ -178,6 +192,9 @@ impl BlockFacts {
                 bubble_column: name == "bubble_column",
                 scaffolding: name == "scaffolding",
                 moving_piston: name == "moving_piston",
+                hardness: json.breaking.get(id).map_or(f32::NAN, |b| b.0),
+                needs_tool: json.breaking.get(id).is_some_and(|b| b.1 != 0),
+                interactive: json.breaking.get(id).is_some_and(|b| b.2 != 0),
             });
         }
         let unknown = StateFacts {
@@ -198,6 +215,9 @@ impl BlockFacts {
             bubble_column: false,
             scaffolding: false,
             moving_piston: false,
+            hardness: f32::NAN,
+            needs_tool: false,
+            interactive: false,
         };
         let mut attributes: Vec<Option<AttributeDef>> = Vec::new();
         for (id, name, default, min, max, player_base) in json.attributes {
@@ -222,15 +242,25 @@ impl BlockFacts {
             entities[i] = Some(EntityTypeDef { name, width, height });
         }
         let mut items: Vec<String> = Vec::new();
-        for (id, name) in json.items {
-            let Ok(i) = usize::try_from(id) else { continue };
+        let mut item_blocks: Vec<Option<String>> = Vec::new();
+        let mut item_tools: Vec<Option<crate::mining::Tool>> = Vec::new();
+        for item in &json.items {
+            let (Some(id), Some(name)) = (item.get(0).and_then(serde_json::Value::as_u64), item.get(1).and_then(|n| n.as_str()))
+            else {
+                continue;
+            };
+            let i = id as usize;
             if i >= 65536 {
                 continue;
             }
             if items.len() <= i {
                 items.resize(i + 1, String::new());
+                item_blocks.resize(i + 1, None);
+                item_tools.resize(i + 1, None);
             }
-            items[i] = name;
+            items[i] = name.to_owned();
+            item_blocks[i] = item.get(2).and_then(|b| b.as_str()).map(str::to_owned);
+            item_tools[i] = item.get(3).and_then(crate::mining::Tool::from_json);
         }
         let fluids = (0..table.state_count())
             .map(|id| {
@@ -256,7 +286,20 @@ impl BlockFacts {
             }
             effects[i] = name;
         }
-        Ok(Self { version: json.version, boxes: json.shapes, shapes, states, unknown, attributes, entities, items, effects, fluids })
+        Ok(Self {
+            version: json.version,
+            boxes: json.shapes,
+            shapes,
+            states,
+            unknown,
+            attributes,
+            entities,
+            items,
+            item_blocks,
+            item_tools,
+            effects,
+            fluids,
+        })
     }
 
     #[inline]
@@ -274,6 +317,12 @@ impl BlockFacts {
     #[inline]
     pub fn collision_shape(&self, state: StateId) -> &VoxelShape {
         &self.shapes[self.get(state).collision as usize]
+    }
+
+    /// A state's outline shape, block-local (what the crosshair hits).
+    #[inline]
+    pub fn outline_shape(&self, state: StateId) -> &VoxelShape {
+        &self.shapes[self.get(state).outline as usize]
     }
 
     pub fn outline_boxes(&self, state: StateId) -> &[[f64; 6]] {

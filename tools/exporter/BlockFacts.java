@@ -4,7 +4,9 @@
 // what the client needs to know about every block state, as vanilla computes
 // it: collision and outline shapes (no-context), whether it hides neighbouring
 // faces, whether it holds a fluid, its friction/speed/jump factors and bounce
-// restitution; and the attribute registry with the player's base values.
+// restitution, its hardness, whether it needs the right tool, and whether
+// right-clicking it does something; the attribute registry with the player's
+// base values; and every item's block (if it places one) and default tool rules.
 //
 // Build and run (see docs/BLOCK_DATA.md):
 //   javac -cp <server jar>:<libraries> -d out BlockFacts.java
@@ -60,6 +62,57 @@ public final class BlockFacts {
         });
     }
 
+    /** Whether the block's class handles right clicks (overrides useWithoutItem or useItemOn). */
+    private static boolean interactive(Block block) {
+        for (Class<?> c = block.getClass(); c != null && c != net.minecraft.world.level.block.state.BlockBehaviour.class; c = c.getSuperclass()) {
+            for (java.lang.reflect.Method m : c.getDeclaredMethods()) {
+                if (m.getName().equals("useWithoutItem") || m.getName().equals("useItemOn")) return true;
+            }
+        }
+        return false;
+    }
+
+    /** Every item's default components, built as Mojang's RegistryComponentsReport builds them. */
+    private static final Map<Object, net.minecraft.core.component.DataComponentMap> ITEM_COMPONENTS = new HashMap<>();
+
+    private static void buildItemComponents() {
+        var lookup = net.minecraft.data.registries.VanillaRegistries.createReloadableLookup(
+            net.minecraft.data.registries.VanillaRegistries.createWorldLookup());
+        for (var pending : BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(lookup)) {
+            pending.forEach((holder, map) -> ITEM_COMPONENTS.put(holder.value(), map));
+        }
+    }
+
+    /** An item's default `tool` component as JSON, or null. */
+    private static String tool(net.minecraft.world.item.Item item) {
+        var components = ITEM_COMPONENTS.get(item);
+        net.minecraft.world.item.component.Tool tool = components == null ? null : components.get(net.minecraft.core.component.DataComponents.TOOL);
+        if (tool == null) return "null";
+        StringBuilder b = new StringBuilder("{\"rules\":[");
+        int i = 0;
+        for (net.minecraft.world.item.component.Tool.Rule rule : tool.rules()) {
+            if (i++ > 0) b.append(',');
+            b.append('[');
+            var tag = rule.blocks().unwrapKey();
+            if (tag.isPresent()) {
+                b.append("\"#").append(tag.get().location()).append('"');
+            } else {
+                b.append('[');
+                int j = 0;
+                for (Holder<Block> h : rule.blocks()) {
+                    if (j++ > 0) b.append(',');
+                    b.append('"').append(BuiltInRegistries.BLOCK.getKey(h.value())).append('"');
+                }
+                b.append(']');
+            }
+            b.append(',').append(rule.speed().map(String::valueOf).orElse("null"));
+            b.append(',').append(rule.correctForDrops().map(String::valueOf).orElse("null")).append(']');
+        }
+        b.append("],\"default\":").append(tool.defaultMiningSpeed());
+        b.append(",\"creative\":").append(tool.canDestroyBlocksInCreative()).append('}');
+        return b.toString();
+    }
+
     public static void main(String[] args) throws IOException {
         if (args.length != 1) {
             System.err.println("usage: BlockFacts <out.json>");
@@ -69,6 +122,7 @@ public final class BlockFacts {
         Bootstrap.bootStrap();
         int count = Block.BLOCK_STATE_REGISTRY.size();
         StringBuilder states = new StringBuilder();
+        StringBuilder breaking = new StringBuilder();
         for (int id = 0; id < count; id++) {
             BlockState s = Block.BLOCK_STATE_REGISTRY.byId(id);
             if (s == null) throw new IllegalStateException("no block state " + id);
@@ -90,6 +144,10 @@ public final class BlockFacts {
                 .append(',').append(block.getFriction()).append(',').append(block.getSpeedFactor())
                 .append(',').append(block.getJumpFactor()).append(',').append(block.getBounceRestitution())
                 .append(',').append(sturdy).append(']');
+            if (id > 0) breaking.append(',');
+            breaking.append('[').append(s.getDestroySpeed(EmptyBlockGetter.INSTANCE, BlockPos.ZERO))
+                .append(',').append(s.requiresCorrectToolForDrops() ? 1 : 0)
+                .append(',').append(interactive(block) ? 1 : 0).append(']');
         }
         // The attribute registry in network id order, with the player's base
         // value for each attribute it has (UpdateAttributes names attributes
@@ -118,12 +176,16 @@ public final class BlockFacts {
                 .append(',').append(type.getHeight()).append(']');
         }
         // Items in network id order (menus name plain items by these).
+        buildItemComponents();
         StringBuilder items = new StringBuilder();
         int it = 0;
         for (net.minecraft.world.item.Item item : BuiltInRegistries.ITEM) {
             if (it++ > 0) items.append(',');
-            items.append('[').append(BuiltInRegistries.ITEM.getId(item)).append(",\"")
-                .append(BuiltInRegistries.ITEM.getKey(item)).append("\"]");
+            String placed = item instanceof net.minecraft.world.item.BlockItem bi
+                ? "\"" + BuiltInRegistries.BLOCK.getKey(bi.getBlock()) + "\"" : "null";
+            items.append("\n[").append(BuiltInRegistries.ITEM.getId(item)).append(",\"")
+                .append(BuiltInRegistries.ITEM.getKey(item)).append("\",").append(placed)
+                .append(',').append(tool(item)).append(']');
         }
         // Mob effects in network id order (the effect packets name them by id).
         StringBuilder effects = new StringBuilder();
@@ -146,8 +208,10 @@ public final class BlockFacts {
             w.write(entities.toString());
             w.write("],\n\"effects\":[");
             w.write(effects.toString());
-            w.write("],\n\"items\":[");
+            w.write("],\n\"item_fields\":[\"id\",\"name\",\"places\",\"tool\"],\n\"items\":[");
             w.write(items.toString());
+            w.write("],\n\"breaking_fields\":[\"hardness\",\"needs_tool\",\"interactive\"],\n\"breaking\":[");
+            w.write(breaking.toString());
             w.write("],\n\"states\":[\n");
             w.write(states.toString());
             w.write("]}\n");
