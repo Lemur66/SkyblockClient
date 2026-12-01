@@ -3,6 +3,7 @@
 //!     sb-client status <host[:port]>
 //!     sb-client join-offline <host[:port]> <name> [seconds]
 //!     sb-client join <host[:port]> [seconds]
+//!     sb-client signin-test
 //!     sb-client world <host[:port]> <name> <blocks.json> [seconds] [--record file] [--view-distance n] [--cache dir]
 //!
 //! `world` joins offline, keeps a copy of the loaded world, and reports what
@@ -29,6 +30,7 @@ fn main() -> Res<()> {
             play(args.get(2).ok_or("missing address")?, &Identity::Offline(name), seconds(4))
         }
         Some("join") => join(args.get(2).ok_or("missing address")?, seconds(3)),
+        Some("signin-test") => signin_test(),
         Some("world") => world(
             args.get(2).ok_or("missing address")?,
             args.get(3).ok_or("missing name")?,
@@ -55,6 +57,34 @@ fn status(address: &str) -> Res<()> {
     let p = server_status::players(address, Duration::from_secs(5))?;
     println!("{address}: {}/{} players online (client protocol {PROTOCOL_VERSION})", p.online, p.max);
     Ok(())
+}
+
+/// Sign in and report what happened, without joining any server: tells
+/// whether Mojang has approved the app yet.
+fn signin_test() -> Res<()> {
+    let client_id = sb_auth::client_id();
+    let endpoints = sb_auth::Endpoints::live();
+    println!("Sign-in test (app {client_id}). This does not join any server.");
+    match sb_auth::sign_in(&endpoints, &client_id, |code| {
+        println!();
+        println!("  1. Open {}", code.verification_uri);
+        println!("  2. Enter the code {}", code.user_code);
+        println!("  3. Sign in with the Microsoft account you play Minecraft with");
+        println!();
+        println!("Waiting for you to finish in the browser...");
+    }) {
+        Ok(session) => {
+            println!();
+            println!("APPROVED: signed in as {}. Mojang has approved the app.", session.name);
+            Ok(())
+        }
+        Err(e) if e.contains("Mojang has not approved") => {
+            println!();
+            println!("NOT APPROVED YET: Microsoft sign-in worked, but Mojang has not approved the app.");
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn join(address: &str, seconds: u64) -> Res<()> {
