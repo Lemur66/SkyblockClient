@@ -59,7 +59,18 @@ fn load(blocks: &str, trace: &str) -> Result<Scene, Box<dyn std::error::Error>> 
     let trace = Trace::read(&mut std::io::BufReader::new(std::fs::File::open(trace)?))?;
     let t = Instant::now();
     let (world, _) = trace.replay()?;
-    let shapes = Shapes::new(&table);
+    // Vanilla's shapes when block_facts.json sits next to blocks.json.
+    let facts_path = std::path::Path::new(blocks).with_file_name("block_facts.json");
+    let shapes = match std::fs::read(&facts_path) {
+        Ok(bytes) => {
+            let facts = sb_physics::BlockFacts::from_json(&bytes, &table)?;
+            Shapes::from_facts(&table, &facts.boxes, |s| {
+                let f = facts.get(s);
+                (f.flags, f.outline as usize)
+            })
+        }
+        Err(_) => Shapes::new(&table),
+    };
     let meshes = sb_mesh::mesh_all(&world, &shapes, std::thread::available_parallelism()?.get());
     println!(
         "loaded {} columns, meshed {} sections in {:.0} ms",

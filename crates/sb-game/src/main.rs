@@ -11,7 +11,10 @@
 //! player's 20 Hz tick; mesh workers turn changed sections into quads; the
 //! main thread only draws, interpolating the player between ticks.
 
+mod ui;
+
 use glam::{DVec3, IVec3};
+use sb_client::menu::{ItemView, Menu};
 use horizon_protocol::connection::Connection;
 use sb_client::{Identity, Session, configure, login};
 use sb_mesh::{Mesher, SectionMesh, Shapes};
@@ -66,9 +69,22 @@ struct View {
     error: Option<String>,
     /// Visible entities: (type id, position at the last tick start, newest position, yaw).
     entities: Vec<(i32, [f64; 3], [f64; 3], f32)>,
+    menu: Option<Menu>,
+    hotbar: Vec<Option<ItemView>>,
+    selected: u8,
+}
+
+/// What the window asks the network thread to do.
+enum Action {
+    Click { slot: usize, right: bool, shift: bool },
+    CloseMenu,
+    UseItem,
+    Select(u8),
+    Command(String),
 }
 
 struct Shared {
+    actions: Mutex<Vec<Action>>,
     controls: Mutex<Controls>,
     view: Mutex<View>,
     running: AtomicBool,
@@ -148,6 +164,7 @@ fn run() -> Res<()> {
     println!("joined; opening the window");
 
     let shared = Arc::new(Shared {
+        actions: Mutex::new(Vec::new()),
         controls: Mutex::new(Controls::default()),
         view: Mutex::new(View { eye: 1.62, ..View::default() }),
         running: AtomicBool::new(true),
@@ -217,6 +234,11 @@ fn run() -> Res<()> {
         worst: Duration::ZERO,
         stats: FrameStats::default(),
         chat_shown: 0,
+        font: sb_render::ui::Font::new(),
+        cursor: (0.0, 0.0),
+        typing: None,
+        menu_open: false,
+        hovered: None,
     };
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -247,6 +269,16 @@ fn network(
             Ok((id, payload)) => session.handle(&mut c, id, &payload)?,
             Err(e) if e.is_timed_out() => {}
             Err(e) => return Err(e.into()),
+        }
+        let actions: Vec<Action> = std::mem::take(&mut *shared.actions.lock().unwrap());
+        for a in actions {
+            match a {
+                Action::Click { slot, right, shift } => session.click(&mut c, slot, right, shift)?,
+                Action::CloseMenu => session.close_menu(&mut c)?,
+                Action::UseItem => session.use_item(&mut c)?,
+                Action::Select(i) => session.select(&mut c, i)?,
+                Action::Command(cmd) => session.command(&mut c, &cmd)?,
+            }
         }
         if session.level != level {
             level = session.level;
@@ -317,6 +349,19 @@ fn network(
             if !session.chat.is_empty() {
                 v.chat.append(&mut session.chat);
             }
+            v.menu = session.menu.clone();
+            // Debug: SB_DEMO_MENU shows the inventory through the menu screen.
+            if v.menu.is_none() && std::env::var_os("SB_DEMO_MENU").is_some() {
+                v.menu = Some(Menu {
+                    container: -1,
+                    kind: 2,
+                    title: vec![sb_client::menu::Span { text: "Inventory (demo)".into(), color: 0x55ffff }],
+                    slots: session.inventory.get(9..36).map(<[_]>::to_vec).unwrap_or_default(),
+                    ..Menu::default()
+                });
+            }
+            v.hotbar = session.inventory.get(36..45).map(<[_]>::to_vec).unwrap_or_default();
+            v.selected = session.selected;
         }
     }
     session.finish()?;
@@ -328,6 +373,7 @@ struct Gpu {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     renderer: Renderer,
+    overlay: sb_render::ui::Overlay,
 }
 
 struct App {
@@ -353,6 +399,14 @@ struct App {
     worst: Duration,
     stats: FrameStats,
     chat_shown: usize,
+    font: sb_render::ui::Font,
+    cursor: (f32, f32),
+    /// The command line being typed, if open.
+    typing: Option<String>,
+    /// Whether a menu was open last frame.
+    menu_open: bool,
+    /// The menu slot under the cursor last frame.
+    hovered: Option<usize>,
 }
 
 impl App {
@@ -369,9 +423,32 @@ impl App {
         }
     }
 
+    fn act(&self, a: Action) {
+        self.shared.actions.lock().unwrap().push(a);
+    }
+
+    fn grab(&mut self, on: bool) {
+        let Some(gpu) = &self.gpu else { return };
+        if on {
+            let ok = gpu
+                .window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| gpu.window.set_cursor_grab(CursorGrabMode::Confined));
+            if ok.is_ok() {
+                gpu.window.set_cursor_visible(false);
+                self.grabbed = true;
+            }
+        } else {
+            let _ = gpu.window.set_cursor_grab(CursorGrabMode::None);
+            gpu.window.set_cursor_visible(true);
+            self.grabbed = false;
+        }
+        self.push_controls();
+    }
+
     fn push_controls(&self) {
         let mut c = self.shared.controls.lock().unwrap();
-        c.keys = if self.grabbed { self.keys() } else { Keys::default() };
+        c.keys = if self.grabbed && self.typing.is_none() { self.keys() } else { Keys::default() };
         c.yaw = self.yaw;
         c.pitch = self.pitch;
     }
@@ -424,6 +501,12 @@ impl App {
             println!("[chat] {line}");
         }
         self.chat_shown = view.chat.len();
+        // A menu opening frees the mouse; closing takes it back.
+        let open = view.menu.is_some();
+        if open != self.menu_open {
+            self.menu_open = open;
+            self.grab(!open);
+        }
         let Some(gpu) = &mut self.gpu else { return };
         if !self.shared.running.load(Ordering::SeqCst) {
             gpu.window.set_title(&format!(
@@ -472,6 +555,14 @@ impl App {
             .collect();
         let mut enc = gpu.renderer.device().create_command_encoder(&Default::default());
         self.stats = gpu.renderer.render_with(&mut enc, &target, gpu.config.width, gpu.config.height, &camera, &boxes);
+        let (w, h) = (gpu.config.width as f32, gpu.config.height as f32);
+        let mut rects = Vec::new();
+        self.hovered = None;
+        match &view.menu {
+            Some(m) => self.hovered = ui::menu(&mut rects, &self.font, m, w, h, self.cursor),
+            None => ui::hud(&mut rects, &self.font, w, h, &view.hotbar, view.selected as usize, &view.chat, self.typing.as_deref()),
+        }
+        gpu.overlay.draw(gpu.renderer.device(), gpu.renderer.queue(), &mut enc, &target, gpu.config.width, gpu.config.height, &rects);
         gpu.renderer.queue().submit([enc.finish()]);
         gpu.window.pre_present_notify();
         gpu.renderer.queue().present(texture);
@@ -553,9 +644,11 @@ impl ApplicationHandler for App {
             color_space: Default::default(),
         };
         surface.configure(&device, &config);
+        let overlay = sb_render::ui::Overlay::new(&device, format);
         let renderer = Renderer::new(device, queue, format, &self.colors, &self.flags);
         println!("click the window to play (Esc releases the mouse). WASD, Space jump, Shift sneak, Ctrl sprint.");
-        self.gpu = Some(Gpu { window, surface, config, renderer });
+        println!("right click: use item (the SkyBlock menu). 1-9: hotbar. T or /: type a command.");
+        self.gpu = Some(Gpu { window, surface, config, renderer, overlay });
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
@@ -572,15 +665,19 @@ impl ApplicationHandler for App {
                 gpu.config.height = size.height.max(1);
                 gpu.surface.configure(gpu.renderer.device(), &gpu.config);
             }
-            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } if !self.grabbed => {
-                let grabbed = gpu
-                    .window
-                    .set_cursor_grab(CursorGrabMode::Locked)
-                    .or_else(|_| gpu.window.set_cursor_grab(CursorGrabMode::Confined));
-                if grabbed.is_ok() {
-                    gpu.window.set_cursor_visible(false);
-                    self.grabbed = true;
-                    self.push_controls();
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = (position.x as f32, position.y as f32);
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => {
+                if self.menu_open {
+                    if let Some(slot) = self.hovered {
+                        let shift = self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);
+                        self.act(Action::Click { slot, right: button == MouseButton::Right, shift });
+                    }
+                } else if !self.grabbed {
+                    self.grab(true);
+                } else if button == MouseButton::Right {
+                    self.act(Action::UseItem);
                 }
             }
             WindowEvent::Focused(false) => {
@@ -589,13 +686,71 @@ impl ApplicationHandler for App {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let PhysicalKey::Code(code) = event.physical_key else { return };
-                if event.state == ElementState::Pressed {
-                    if code == KeyCode::Escape {
-                        let _ = gpu.window.set_cursor_grab(CursorGrabMode::None);
-                        gpu.window.set_cursor_visible(true);
-                        self.grabbed = false;
+                let pressed = event.state == ElementState::Pressed;
+                // Typing a command.
+                if let Some(text) = &mut self.typing {
+                    if pressed {
+                        match code {
+                            KeyCode::Escape => self.typing = None,
+                            KeyCode::Enter | KeyCode::NumpadEnter => {
+                                let line = self.typing.take().unwrap_or_default();
+                                if line.starts_with('/') {
+                                    self.act(Action::Command(line));
+                                } else if !line.trim().is_empty() {
+                                    println!("only commands (starting with /) can be sent so far");
+                                }
+                            }
+                            KeyCode::Backspace => {
+                                text.pop();
+                            }
+                            _ => {
+                                if let Some(t) = &event.text {
+                                    text.extend(t.chars().filter(|c| !c.is_control()));
+                                }
+                            }
+                        }
                     }
-                    self.keys.insert(code);
+                    self.push_controls();
+                    return;
+                }
+                if pressed {
+                    match code {
+                        KeyCode::Escape if self.menu_open => self.act(Action::CloseMenu),
+                        KeyCode::Escape => self.grab(false),
+                        KeyCode::KeyT | KeyCode::Slash if !self.menu_open => {
+                            self.typing = Some(if code == KeyCode::Slash { "/".into() } else { String::new() });
+                            self.keys.clear();
+                        }
+                        KeyCode::Digit1
+                        | KeyCode::Digit2
+                        | KeyCode::Digit3
+                        | KeyCode::Digit4
+                        | KeyCode::Digit5
+                        | KeyCode::Digit6
+                        | KeyCode::Digit7
+                        | KeyCode::Digit8
+                        | KeyCode::Digit9 => {
+                            let i = [
+                                KeyCode::Digit1,
+                                KeyCode::Digit2,
+                                KeyCode::Digit3,
+                                KeyCode::Digit4,
+                                KeyCode::Digit5,
+                                KeyCode::Digit6,
+                                KeyCode::Digit7,
+                                KeyCode::Digit8,
+                                KeyCode::Digit9,
+                            ]
+                            .iter()
+                            .position(|&k| k == code)
+                            .unwrap_or(0);
+                            self.act(Action::Select(i as u8));
+                        }
+                        _ => {}
+                    }
+                    if self.typing.is_none() {
+                        self.keys.insert(code);
+                    }
                 } else {
                     self.keys.remove(&code);
                 }

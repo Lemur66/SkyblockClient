@@ -1,7 +1,10 @@
 //! One play session: the packets the server sends, the world they build, and
 //! the local player's 20 Hz tick with the packets vanilla sends back.
 
-use crate::{Res, language};
+use crate::{
+    Res, language,
+    menu::{ItemView, Menu},
+};
 use horizon_core::geometry::Vec3;
 use horizon_protocol::{
     connection::Connection,
@@ -55,6 +58,14 @@ pub struct Session<'a> {
     pub stats: PlayStats,
     /// Chat and system lines received, newest last.
     pub chat: Vec<String>,
+    /// The open menu, if any.
+    pub menu: Option<Menu>,
+    /// The player's inventory (container 0): 46 slots, hotbar at 36-44.
+    pub inventory: Vec<Option<ItemView>>,
+    inventory_state: i32,
+    /// Selected hotbar slot (0-8).
+    pub selected: u8,
+    sequence: i32,
     /// Every other entity the server told us about, by id.
     pub entities: std::collections::HashMap<i32, Entity>,
     sender: PositionSender,
@@ -85,6 +96,11 @@ impl<'a> Session<'a> {
             stats: PlayStats::default(),
             chat: Vec::new(),
             entities: std::collections::HashMap::new(),
+            menu: None,
+            inventory: vec![None; 46],
+            inventory_state: 0,
+            selected: 0,
+            sequence: 0,
             sender: PositionSender::default(),
             loaded_sent: false,
             dimension: String::new(),
@@ -286,6 +302,55 @@ impl<'a> Session<'a> {
                     }
                 }
             }
+            play::Clientbound::OpenScreen(p) => {
+                self.menu = Some(Menu {
+                    container: p.container,
+                    kind: p.menu,
+                    title: crate::menu::spans(&p.title),
+                    ..Menu::default()
+                });
+            }
+            play::Clientbound::ContainerSetContent(p) => {
+                let names = self.item_names();
+                let views: Vec<Option<ItemView>> =
+                    p.items.iter().map(|s| s.as_ref().map(|s| ItemView::of(s, names))).collect();
+                if p.container == 0 {
+                    self.inventory = views;
+                    self.inventory.resize(46, None);
+                    self.inventory_state = p.state;
+                } else if let Some(m) = self.menu.as_mut().filter(|m| m.container == p.container) {
+                    m.slots = views;
+                    m.raw = p.items.clone();
+                    m.state = p.state;
+                }
+            }
+            play::Clientbound::ContainerSetSlot(p) => {
+                let names = self.item_names();
+                let view = p.item.as_ref().map(|s| ItemView::of(s, names));
+                let slot = p.slot as usize;
+                if p.container == 0 {
+                    if let Some(s) = self.inventory.get_mut(slot) {
+                        *s = view;
+                    }
+                    self.inventory_state = p.state;
+                } else if let Some(m) = self.menu.as_mut().filter(|m| m.container == p.container) {
+                    if m.slots.len() <= slot {
+                        m.slots.resize(slot + 1, None);
+                        m.raw.resize(slot + 1, None);
+                    }
+                    m.slots[slot] = view;
+                    m.raw[slot] = p.item.clone();
+                    m.state = p.state;
+                }
+            }
+            play::Clientbound::ContainerClose(p) => {
+                if self.menu.as_ref().is_some_and(|m| m.container == p.container) {
+                    self.menu = None;
+                }
+            }
+            play::Clientbound::SetHeldSlot(p) => {
+                self.selected = p.slot.clamp(0, 8) as u8;
+            }
             play::Clientbound::KeepAlive(p) => {
                 c.send(&play::Serverbound::KeepAlive(cfg::KeepAlive { id: p.id }).encode())?
             }
@@ -357,6 +422,74 @@ impl<'a> Session<'a> {
             }
         }
         c.send(&play::Serverbound::ClientTickEnd(Empty).encode())?;
+        Ok(())
+    }
+
+    fn item_names(&self) -> &'a [String] {
+        match self.blocks {
+            Some((_, Some(facts))) => &facts.items,
+            _ => &[],
+        }
+    }
+
+    /// Click a slot of the open menu (ServerboundContainerClickPacket).
+    /// Like vanilla, the client predicts a pickup: the slot empties and the
+    /// item goes to the cursor; the server corrects whatever it disagrees with.
+    pub fn click(&mut self, c: &mut Connection, slot: usize, right: bool, shift: bool) -> Res<()> {
+        let Some(m) = &self.menu else { return Ok(()) };
+        let stack = m.raw.get(slot).cloned().flatten();
+        let hashed = stack.as_ref().map(horizon_protocol::item::Hashed::of);
+        let (changed, carried) = if shift { (vec![], None) } else { (vec![(slot as i16, None)], hashed) };
+        c.send(
+            &play::Serverbound::ContainerClick(play::ContainerClick {
+                container: m.container,
+                state: m.state,
+                slot: slot as i16,
+                button: i8::from(right),
+                input: i32::from(shift),
+                changed,
+                carried,
+            })
+            .encode(),
+        )?;
+        Ok(())
+    }
+
+    /// Close the open menu (ServerboundContainerClosePacket).
+    pub fn close_menu(&mut self, c: &mut Connection) -> Res<()> {
+        if let Some(m) = self.menu.take() {
+            c.send(&play::Serverbound::ContainerClose(play::ContainerClose { container: m.container }).encode())?;
+        }
+        Ok(())
+    }
+
+    /// Use the held item (right click in the air): SkyBlock's menu star.
+    pub fn use_item(&mut self, c: &mut Connection) -> Res<()> {
+        let Some(p) = &self.player else { return Ok(()) };
+        self.sequence += 1;
+        c.send(
+            &play::Serverbound::UseItem(play::UseItem { hand: 0, sequence: self.sequence, yaw: p.yaw, pitch: p.pitch })
+                .encode(),
+        )?;
+        Ok(())
+    }
+
+    /// Select a hotbar slot (0-8).
+    pub fn select(&mut self, c: &mut Connection, slot: u8) -> Res<()> {
+        let slot = slot.min(8);
+        if slot != self.selected {
+            self.selected = slot;
+            c.send(&play::Serverbound::SetCarriedItem(play::SetCarriedItem { slot: i16::from(slot) }).encode())?;
+        }
+        Ok(())
+    }
+
+    /// Run a command (without the leading slash).
+    pub fn command(&mut self, c: &mut Connection, command: &str) -> Res<()> {
+        let command = command.trim().trim_start_matches('/');
+        if !command.is_empty() {
+            c.send(&play::Serverbound::ChatCommand(play::ChatCommand { command: command.into() }).encode())?;
+        }
         Ok(())
     }
 

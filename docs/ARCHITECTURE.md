@@ -82,4 +82,9 @@ Frame rates must be measured on real hardware: run the viewer.
    mesh workers, render thread interpolating between ticks; tested against
    the official server: join, fall, sprint-walk, turn, collide, with the
    server's position and rotation matching the client's)
-6. Block look (partial shapes, transparency), entities, SkyBlock UI
+6. Block look (done: vanilla outline shapes, plants, translucent glass and
+   water), entities (done: tracked and drawn as boxes, invisible ones
+   hidden), SkyBlock UI (first version: menus as card grids with coloured
+   names and lore tooltips, clicks; HUD with hotbar and chat; commands)
+7. Next: textures in our own art style, entity models, fluids and climbing
+   in physics, Hypixel island detection for the chunk cache

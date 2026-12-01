@@ -150,6 +150,7 @@ pub fn configure(c: &mut Connection, view_distance: i8) -> Res<Dynamic> {
     }
 }
 
+pub mod menu;
 pub mod session;
 pub use session::{PlayStats, Session};
 

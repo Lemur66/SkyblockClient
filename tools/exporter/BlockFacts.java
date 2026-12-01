@@ -110,6 +110,14 @@ public final class BlockFacts {
                 .append(BuiltInRegistries.ENTITY_TYPE.getKey(type)).append("\",").append(type.getWidth())
                 .append(',').append(type.getHeight()).append(']');
         }
+        // Items in network id order (menus name plain items by these).
+        StringBuilder items = new StringBuilder();
+        int it = 0;
+        for (net.minecraft.world.item.Item item : BuiltInRegistries.ITEM) {
+            if (it++ > 0) items.append(',');
+            items.append('[').append(BuiltInRegistries.ITEM.getId(item)).append(",\"")
+                .append(BuiltInRegistries.ITEM.getKey(item)).append("\"]");
+        }
         try (BufferedWriter w = Files.newBufferedWriter(Path.of(args[0]), StandardCharsets.UTF_8)) {
             w.write("{\"format\":1,\"version\":\"");
             w.write(SharedConstants.getCurrentVersion().name());
@@ -121,6 +129,8 @@ public final class BlockFacts {
             w.write(attributes.toString());
             w.write("],\n\"entity_fields\":[\"id\",\"name\",\"width\",\"height\"],\n\"entities\":[\n");
             w.write(entities.toString());
+            w.write("],\n\"items\":[");
+            w.write(items.toString());
             w.write("],\n\"states\":[\n");
             w.write(states.toString());
             w.write("]}\n");

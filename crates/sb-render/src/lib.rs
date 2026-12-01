@@ -9,6 +9,7 @@
 //! vertex shaders expand quads into triangles (vertex pulling).
 
 pub mod palette;
+pub mod ui;
 
 use glam::{DVec3, IVec3, Mat4, Vec3, Vec4};
 use sb_mesh::{Detail, SectionMesh};

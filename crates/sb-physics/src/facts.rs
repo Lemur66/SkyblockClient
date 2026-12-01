@@ -16,6 +16,8 @@ struct Json {
     attributes: Vec<(i32, String, f64, f64, f64, Option<f64>)>,
     #[serde(default)]
     entities: Vec<(i32, String, f32, f32)>,
+    #[serde(default)]
+    items: Vec<(i32, String)>,
     states: Vec<(usize, usize, u8, f32, f32, f32, f32)>,
 }
 
@@ -72,6 +74,8 @@ pub struct BlockFacts {
     pub attributes: Vec<Option<AttributeDef>>,
     /// Entity types, indexed by network id.
     pub entities: Vec<Option<EntityTypeDef>>,
+    /// Item names (`minecraft:diamond`), indexed by network id.
+    pub items: Vec<String>,
 }
 
 /// Build a voxel shape from its boxes: the grid of every box edge, with the
@@ -206,7 +210,18 @@ impl BlockFacts {
             }
             entities[i] = Some(EntityTypeDef { name, width, height });
         }
-        Ok(Self { version: json.version, boxes: json.shapes, shapes, states, unknown, attributes, entities })
+        let mut items: Vec<String> = Vec::new();
+        for (id, name) in json.items {
+            let Ok(i) = usize::try_from(id) else { continue };
+            if i >= 65536 {
+                continue;
+            }
+            if items.len() <= i {
+                items.resize(i + 1, String::new());
+            }
+            items[i] = name;
+        }
+        Ok(Self { version: json.version, boxes: json.shapes, shapes, states, unknown, attributes, entities, items })
     }
 
     #[inline]
