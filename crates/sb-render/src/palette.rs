@@ -122,3 +122,32 @@ fn hsl(h: f32, s: f32, l: f32) -> [u8; 3] {
     };
     [((r + m) * 255.0) as u8, ((g + m) * 255.0) as u8, ((b + m) * 255.0) as u8]
 }
+
+/// An entity's colour by type name, RGBA8 bits: players blue, hostile mobs
+/// red, passive animals green, villagers and NPC-likes tan, items yellow,
+/// everything else grey.
+pub fn entity_color(name: &str) -> u32 {
+    let short = name.strip_prefix("minecraft:").unwrap_or(name);
+    const HOSTILE: &[&str] = &[
+        "zombie", "skeleton", "creeper", "spider", "enderman", "witch", "slime", "blaze", "ghast", "wither",
+        "phantom", "drowned", "husk", "stray", "pillager", "vindicator", "evoker", "ravager", "silverfish",
+        "endermite", "guardian", "shulker", "hoglin", "piglin", "zoglin", "magma_cube", "vex", "warden", "breeze",
+        "bogged", "creaking", "cave_spider", "zombified_piglin", "elder_guardian", "wither_skeleton", "parched",
+    ];
+    const PASSIVE: &[&str] = &[
+        "cow", "pig", "sheep", "chicken", "horse", "donkey", "mule", "rabbit", "wolf", "cat", "fox", "bee",
+        "goat", "llama", "panda", "parrot", "turtle", "axolotl", "frog", "camel", "sniffer", "armadillo", "ocelot",
+        "mooshroom", "polar_bear", "dolphin", "squid", "glow_squid", "cod", "salmon", "tropical_fish", "bat",
+        "strider", "allay", "happy_ghast", "nautilus",
+    ];
+    let rgb = match short {
+        "player" => [70, 120, 220],
+        "villager" | "wandering_trader" => [190, 150, 110],
+        "armor_stand" => [200, 180, 140],
+        "item" | "experience_orb" => [240, 210, 60],
+        s if HOSTILE.contains(&s) => [200, 60, 50],
+        s if PASSIVE.contains(&s) => [90, 180, 90],
+        _ => [150, 150, 150],
+    };
+    pack(rgb, 255)
+}

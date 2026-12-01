@@ -183,6 +183,24 @@ fn arena_buffer(device: &wgpu::Device, label: &str, element: u64, capacity: u32)
     })
 }
 
+/// An entity to draw: a box standing on `feet`, `yaw` in degrees
+/// (Minecraft's convention), colour as RGBA8 bits.
+#[derive(Clone, Copy, Debug)]
+pub struct EntityBox {
+    pub feet: DVec3,
+    pub width: f32,
+    pub height: f32,
+    pub yaw: f32,
+    pub color: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct EntityGpu {
+    pos_yaw: [f32; 4],
+    size_color: [f32; 4],
+}
+
 /// What the last frame drew.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameStats {
@@ -191,6 +209,7 @@ pub struct FrameStats {
     /// Quads and details drawn.
     pub quads: u32,
     pub draws: u32,
+    pub entities: u32,
 }
 
 pub struct Renderer {
@@ -215,6 +234,11 @@ pub struct Renderer {
     free_slots: Vec<u16>,
     draws: Vec<wgpu::util::DrawIndirectArgs>,
     depth: Option<(wgpu::TextureView, u32, u32)>,
+    entity_pipeline: wgpu::RenderPipeline,
+    entity_layout: wgpu::BindGroupLayout,
+    entity_buffer: wgpu::Buffer,
+    entity_capacity: u32,
+    entity_group: wgpu::BindGroup,
     /// Sky and fog colour, sRGB.
     pub sky: [f32; 3],
 }
@@ -364,6 +388,68 @@ impl Renderer {
         let indirect_capacity = 4096;
         let indirect = indirect_buffer(&device, indirect_capacity);
         let bind_group = bind_group(&device, &layout, [&camera, &quads.buffer, &sections_buf, &colors, &details.buffer, &flags]);
+
+        // Entities: their own small pipeline and bind group.
+        let entity_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("entities"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("entity.wgsl").into()),
+        });
+        let entity_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("entities"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                storage(1),
+            ],
+        });
+        let entity_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("entities"),
+            bind_group_layouts: &[Some(&entity_layout)],
+            immediate_size: 0,
+        });
+        let entity_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("entities"),
+            layout: Some(&entity_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &entity_shader,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &entity_shader,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState { format: target, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Greater),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let entity_capacity = 1024;
+        let entity_buffer = entity_buffer(&device, entity_capacity);
+        let entity_group = entity_group(&device, &entity_layout, &camera, &entity_buffer);
         Self {
             device,
             queue,
@@ -386,6 +472,11 @@ impl Renderer {
             free_slots: (0..MAX_SLOTS as u32).rev().map(|s| s as u16).collect(),
             draws: Vec::new(),
             depth: None,
+            entity_pipeline,
+            entity_layout,
+            entity_buffer,
+            entity_capacity,
+            entity_group,
             sky: [0.62, 0.78, 0.96],
         }
     }
@@ -550,6 +641,19 @@ impl Renderer {
         height: u32,
         camera: &Camera,
     ) -> FrameStats {
+        self.render_with(encoder, target, width, height, camera, &[])
+    }
+
+    /// Draw the world and `entities`.
+    pub fn render_with(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        camera: &Camera,
+        entities: &[EntityBox],
+    ) -> FrameStats {
         let cam_block = camera.pos.floor();
         let origin = cam_block.as_ivec3();
         let frac = (camera.pos - cam_block).as_vec3();
@@ -630,6 +734,31 @@ impl Renderer {
             self.queue.write_buffer(&self.indirect, 0, &bytes);
         }
 
+        // Entities, camera-relative, within the fog.
+        let fog2 = f64::from(camera.fog * camera.fog);
+        let gpu_entities: Vec<EntityGpu> = entities
+            .iter()
+            .filter(|e| (e.feet - camera.pos).length_squared() < fog2)
+            .map(|e| {
+                let rel = (e.feet - camera.pos).as_vec3();
+                // Minecraft yaw: 0 faces +Z, turning toward -X.
+                let yaw = -e.yaw.to_radians();
+                EntityGpu {
+                    pos_yaw: [rel.x, rel.y, rel.z, yaw],
+                    size_color: [e.width, e.height, f32::from_bits(e.color), 0.0],
+                }
+            })
+            .collect();
+        stats.entities = gpu_entities.len() as u32;
+        if !gpu_entities.is_empty() {
+            if gpu_entities.len() as u32 > self.entity_capacity {
+                self.entity_capacity = (gpu_entities.len() as u32).next_power_of_two();
+                self.entity_buffer = entity_buffer(&self.device, self.entity_capacity);
+                self.entity_group = entity_group(&self.device, &self.entity_layout, &self.camera, &self.entity_buffer);
+            }
+            self.queue.write_buffer(&self.entity_buffer, 0, bytemuck::cast_slice(&gpu_entities));
+        }
+
         let depth = self.depth_view(width, height);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("world"),
@@ -659,7 +788,14 @@ impl Renderer {
         pass.set_bind_group(0, &self.bind_group, &[]);
         let pipelines = [&self.opaque, &self.detail, &self.clear, &self.detail_clear];
         let mut from = 0;
-        for (pipeline, &to) in pipelines.iter().zip(&lists) {
+        for (i, (pipeline, &to)) in pipelines.iter().zip(&lists).enumerate() {
+            // Entities after the opaque world, before anything translucent.
+            if i == 2 && !gpu_entities.is_empty() {
+                pass.set_pipeline(&self.entity_pipeline);
+                pass.set_bind_group(0, &self.entity_group, &[]);
+                pass.draw(0..36, 0..gpu_entities.len() as u32);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+            }
             if to > from {
                 pass.set_pipeline(pipeline);
                 if self.multi_draw {
@@ -679,6 +815,31 @@ impl Renderer {
 /// sRGB to linear (approximate gamma 2.2), for colours given as sRGB.
 fn linear(c: f32) -> f32 {
     c.powf(2.2)
+}
+
+fn entity_buffer(device: &wgpu::Device, capacity: u32) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("entities"),
+        size: u64::from(capacity) * std::mem::size_of::<EntityGpu>() as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn entity_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    camera: &wgpu::Buffer,
+    entities: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("entities"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: camera.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: entities.as_entire_binding() },
+        ],
+    })
 }
 
 fn indirect_buffer(device: &wgpu::Device, capacity: u32) -> wgpu::Buffer {

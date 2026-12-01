@@ -16,6 +16,22 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Another entity as the client last heard of it.
+#[derive(Clone, Debug)]
+pub struct Entity {
+    pub kind: i32,
+    /// Position at the start of this client tick, and the newest one.
+    pub previous: [f64; 3],
+    pub position: [f64; 3],
+    /// Degrees.
+    pub yaw: f32,
+    pub invisible: bool,
+}
+
+fn angle(b: i8) -> f32 {
+    f32::from(b) * 360.0 / 256.0
+}
+
 /// What a play session saw.
 #[derive(Debug, Default)]
 pub struct PlayStats {
@@ -39,6 +55,8 @@ pub struct Session<'a> {
     pub stats: PlayStats,
     /// Chat and system lines received, newest last.
     pub chat: Vec<String>,
+    /// Every other entity the server told us about, by id.
+    pub entities: std::collections::HashMap<i32, Entity>,
     sender: PositionSender,
     loaded_sent: bool,
     dimension: String,
@@ -66,6 +84,7 @@ impl<'a> Session<'a> {
             recording: false,
             stats: PlayStats::default(),
             chat: Vec::new(),
+            entities: std::collections::HashMap::new(),
             sender: PositionSender::default(),
             loaded_sent: false,
             dimension: String::new(),
@@ -82,6 +101,7 @@ impl<'a> Session<'a> {
     fn new_level(&mut self, dimension_type: i32, dimension: &str) -> Res<()> {
         self.dimension = dimension.to_owned();
         self.level += 1;
+        self.entities.clear();
         let Some((table, _)) = self.blocks else { return Ok(()) };
         if let (Some(old), Some(s)) = (self.world.as_mut(), self.store.as_ref()) {
             s.save(old)?;
@@ -205,6 +225,67 @@ impl<'a> Session<'a> {
                     player.may_fly = p.flags & 4 != 0;
                 }
             }
+            play::Clientbound::AddEntity(p) => {
+                self.entities.insert(p.id, Entity {
+                    kind: p.kind,
+                    previous: p.position,
+                    position: p.position,
+                    yaw: angle(p.yaw),
+                    invisible: false,
+                });
+            }
+            play::Clientbound::RemoveEntities(p) => {
+                for id in &p.ids {
+                    self.entities.remove(id);
+                }
+            }
+            play::Clientbound::MoveEntityPos(play::MoveEntityPos(m))
+            | play::Clientbound::MoveEntityPosRot(play::MoveEntityPosRot(m))
+            | play::Clientbound::MoveEntityRot(play::MoveEntityRot(m)) => {
+                if let Some(e) = self.entities.get_mut(&m.id) {
+                    if let Some(play::VecDelta::Linear(d)) = &m.delta {
+                        e.position = play::VecDelta::apply(e.position, *d);
+                    } else if let Some(play::VecDelta::Stepped(steps)) = &m.delta {
+                        for (d, _) in steps {
+                            e.position = play::VecDelta::apply(e.position, *d);
+                        }
+                    }
+                    if let Some((yaw, _)) = m.rotation {
+                        e.yaw = angle(yaw);
+                    }
+                }
+            }
+            play::Clientbound::EntityPositionSync(p) => {
+                if let Some(e) = self.entities.get_mut(&p.id) {
+                    e.position = p.path.end();
+                    e.yaw = p.yaw;
+                }
+            }
+            play::Clientbound::TeleportEntity(p) => {
+                use play::relative as rel;
+                if let Some(e) = self.entities.get_mut(&p.id) {
+                    let pick = |bit: i32, base: f64, v: f64| if p.relatives & bit != 0 { base + v } else { v };
+                    e.position = [
+                        pick(rel::X, e.position[0], p.position[0]),
+                        pick(rel::Y, e.position[1], p.position[1]),
+                        pick(rel::Z, e.position[2], p.position[2]),
+                    ];
+                    e.yaw = if p.relatives & rel::Y_ROT != 0 { e.yaw + p.yaw } else { p.yaw };
+                }
+            }
+            // Entity data index 0 is the shared flags byte; 0x20 = invisible
+            // (SkyBlock's floating text is invisible armor stands).
+            play::Clientbound::SetEntityData(p) => {
+                if let Some(e) = self.entities.get_mut(&p.id) {
+                    for (index, _, value) in &p.values {
+                        if *index == 0
+                            && let horizon_protocol::entity_data::Value::Byte(flags) = value
+                        {
+                            e.invisible = flags & 0x20 != 0;
+                        }
+                    }
+                }
+            }
             play::Clientbound::KeepAlive(p) => {
                 c.send(&play::Serverbound::KeepAlive(cfg::KeepAlive { id: p.id }).encode())?
             }
@@ -240,6 +321,9 @@ impl<'a> Session<'a> {
     /// One client tick (Minecraft.tick): the player moves, the server hears
     /// about it, and the tick ends with ClientTickEnd.
     pub fn tick(&mut self, c: &mut Connection, keys: Keys) -> Res<()> {
+        for e in self.entities.values_mut() {
+            e.previous = e.position;
+        }
         let Some(world) = &self.world else {
             // No world kept (no block data): still end the tick like vanilla.
             if self.player.is_some() {

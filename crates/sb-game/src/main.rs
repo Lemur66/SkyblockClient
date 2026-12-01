@@ -64,6 +64,8 @@ struct View {
     dimension: String,
     chat: Vec<String>,
     error: Option<String>,
+    /// Visible entities: (type id, position at the last tick start, newest position, yaw).
+    entities: Vec<(i32, [f64; 3], [f64; 3], f32)>,
 }
 
 struct Shared {
@@ -195,6 +197,12 @@ fn run() -> Res<()> {
         updates: update_rx,
         colors: palette::colors(table),
         flags: sb_render::block_flags(table),
+        facts,
+        entity_colors: facts
+            .entities
+            .iter()
+            .map(|e| e.as_ref().map_or(0xff969696, |e| palette::entity_color(&e.name)))
+            .collect(),
         gpu: None,
         keys: HashSet::new(),
         grabbed: false,
@@ -275,6 +283,10 @@ fn network(
                 v.current = [p.position.x, p.position.y, p.position.z];
                 v.eye = p.eye_height();
                 v.tick_at = Some(Instant::now());
+                v.entities.clear();
+                v.entities.extend(
+                    session.entities.values().filter(|e| !e.invisible).map(|e| (e.kind, e.previous, e.position, e.yaw)),
+                );
             }
         }
         // Changed sections go to the mesh workers.
@@ -323,6 +335,9 @@ struct App {
     updates: mpsc::Receiver<Update>,
     colors: Vec<u32>,
     flags: Vec<u32>,
+    facts: &'static BlockFacts,
+    /// Entity colours by type id.
+    entity_colors: Vec<u32>,
     gpu: Option<Gpu>,
     keys: HashSet<KeyCode>,
     grabbed: bool,
@@ -441,8 +456,22 @@ impl App {
             aspect: gpu.config.width as f32 / gpu.config.height as f32,
             fog: 48.0 * 16.0,
         };
+        let boxes: Vec<sb_render::EntityBox> = view
+            .entities
+            .iter()
+            .filter_map(|&(kind, prev, cur, yaw)| {
+                let t = self.facts.entity_type(kind)?;
+                Some(sb_render::EntityBox {
+                    feet: DVec3::new(lerp(prev[0], cur[0]), lerp(prev[1], cur[1]), lerp(prev[2], cur[2])),
+                    width: t.width,
+                    height: t.height,
+                    yaw,
+                    color: self.entity_colors.get(kind as usize).copied().unwrap_or(0xff969696),
+                })
+            })
+            .collect();
         let mut enc = gpu.renderer.device().create_command_encoder(&Default::default());
-        self.stats = gpu.renderer.render(&mut enc, &target, gpu.config.width, gpu.config.height, &camera);
+        self.stats = gpu.renderer.render_with(&mut enc, &target, gpu.config.width, gpu.config.height, &camera, &boxes);
         gpu.renderer.queue().submit([enc.finish()]);
         gpu.window.pre_present_notify();
         gpu.renderer.queue().present(texture);
@@ -454,7 +483,7 @@ impl App {
         if self.window_start.elapsed() >= Duration::from_secs(1) && self.shared.running.load(Ordering::SeqCst) {
             let fps = f64::from(self.frames) / self.window_start.elapsed().as_secs_f64();
             gpu.window.set_title(&format!(
-                "SkyblockClient | {fps:.0} FPS (worst {:.1} ms) | {} | ({:.1}, {:.1}, {:.1}) | {} live + {} remembered chunks | {} quads drawn",
+                "SkyblockClient | {fps:.0} FPS (worst {:.1} ms) | {} | ({:.1}, {:.1}, {:.1}) | {} live + {} remembered chunks | {} quads, {} entities drawn",
                 self.worst.as_secs_f64() * 1e3,
                 view.dimension,
                 view.current[0],
@@ -463,6 +492,7 @@ impl App {
                 view.live,
                 view.columns - view.live,
                 self.stats.quads,
+                self.stats.entities,
             ));
             self.frames = 0;
             self.worst = Duration::ZERO;

@@ -24,6 +24,7 @@ import java.util.Map;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.Holder;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EntityTypes;
 import net.minecraft.world.entity.ai.attributes.Attribute;
 import net.minecraft.world.entity.ai.attributes.AttributeSupplier;
@@ -100,6 +101,15 @@ public final class BlockFacts {
                 .append("\",").append(a.getDefaultValue()).append(',').append(min).append(',').append(max)
                 .append(',').append(base).append(']');
         }
+        // Entity types in network id order with their dimensions.
+        StringBuilder entities = new StringBuilder();
+        int e = 0;
+        for (EntityType<?> type : BuiltInRegistries.ENTITY_TYPE) {
+            if (e++ > 0) entities.append(",\n");
+            entities.append('[').append(BuiltInRegistries.ENTITY_TYPE.getId(type)).append(",\"")
+                .append(BuiltInRegistries.ENTITY_TYPE.getKey(type)).append("\",").append(type.getWidth())
+                .append(',').append(type.getHeight()).append(']');
+        }
         try (BufferedWriter w = Files.newBufferedWriter(Path.of(args[0]), StandardCharsets.UTF_8)) {
             w.write("{\"format\":1,\"version\":\"");
             w.write(SharedConstants.getCurrentVersion().name());
@@ -109,6 +119,8 @@ public final class BlockFacts {
             w.write("],\n\"attribute_fields\":[\"id\",\"name\",\"default\",\"min\",\"max\",\"player_base\"],");
             w.write("\n\"attributes\":[\n");
             w.write(attributes.toString());
+            w.write("],\n\"entity_fields\":[\"id\",\"name\",\"width\",\"height\"],\n\"entities\":[\n");
+            w.write(entities.toString());
             w.write("],\n\"states\":[\n");
             w.write(states.toString());
             w.write("]}\n");

@@ -14,6 +14,8 @@ struct Json {
     version: String,
     shapes: Vec<Vec<[f64; 6]>>,
     attributes: Vec<(i32, String, f64, f64, f64, Option<f64>)>,
+    #[serde(default)]
+    entities: Vec<(i32, String, f32, f32)>,
     states: Vec<(usize, usize, u8, f32, f32, f32, f32)>,
 }
 
@@ -26,6 +28,14 @@ pub struct AttributeDef {
     pub max: f64,
     /// The player's base value, when players have this attribute.
     pub player_base: Option<f64>,
+}
+
+/// An entity type's name and size.
+#[derive(Clone, Debug)]
+pub struct EntityTypeDef {
+    pub name: String,
+    pub width: f32,
+    pub height: f32,
 }
 
 /// What movement and rendering need to know about one block state.
@@ -60,6 +70,8 @@ pub struct BlockFacts {
     unknown: StateFacts,
     /// Attribute registry, indexed by network id.
     pub attributes: Vec<Option<AttributeDef>>,
+    /// Entity types, indexed by network id.
+    pub entities: Vec<Option<EntityTypeDef>>,
 }
 
 /// Build a voxel shape from its boxes: the grid of every box edge, with the
@@ -183,7 +195,18 @@ impl BlockFacts {
             }
             attributes[i] = Some(AttributeDef { name, default, min, max, player_base });
         }
-        Ok(Self { version: json.version, boxes: json.shapes, shapes, states, unknown, attributes })
+        let mut entities: Vec<Option<EntityTypeDef>> = Vec::new();
+        for (id, name, width, height) in json.entities {
+            let Ok(i) = usize::try_from(id) else { continue };
+            if i >= 4096 {
+                continue;
+            }
+            if entities.len() <= i {
+                entities.resize(i + 1, None);
+            }
+            entities[i] = Some(EntityTypeDef { name, width, height });
+        }
+        Ok(Self { version: json.version, boxes: json.shapes, shapes, states, unknown, attributes, entities })
     }
 
     #[inline]
@@ -208,6 +231,10 @@ impl BlockFacts {
     /// An attribute's network id by name (`minecraft:movement_speed`).
     pub fn attribute_id(&self, name: &str) -> Option<usize> {
         self.attributes.iter().position(|a| a.as_ref().is_some_and(|a| a.name == name))
+    }
+
+    pub fn entity_type(&self, id: i32) -> Option<&EntityTypeDef> {
+        self.entities.get(usize::try_from(id).ok()?)?.as_ref()
     }
 
     pub fn state_count(&self) -> usize {
