@@ -5,6 +5,7 @@
 //!     sb-client join <host[:port]> [seconds]
 //!     sb-client signin-test
 //!     sb-client world <host[:port]> <name> <blocks.json> [seconds] [--record file] [--view-distance n] [--cache dir]
+//!         [--facts block_facts.json] [--walk ticks]
 //!
 //! `world` joins offline, keeps a copy of the loaded world, and reports what
 //! it holds. `blocks.json` comes from the vanilla data generator
@@ -16,8 +17,9 @@
 //! only stays connected.
 
 use horizon_protocol::{PROTOCOL_VERSION, connection::Connection, server_status, servers::parse_address};
-use sb_client::{Identity, Res, configure, login, stay};
-use sb_world::{BlockTable, World};
+use sb_client::{Identity, Res, Session, configure, login, stay};
+use sb_physics::{BlockFacts, Keys};
+use sb_world::BlockTable;
 use std::time::Duration;
 
 fn main() -> Res<()> {
@@ -36,13 +38,13 @@ fn main() -> Res<()> {
             args.get(3).ok_or("missing name")?,
             args.get(4).ok_or("missing blocks.json")?,
             seconds(5),
-            args.iter().position(|a| a == "--record").and_then(|i| args.get(i + 1)).map(String::as_str),
-            args.iter()
-                .position(|a| a == "--view-distance")
-                .and_then(|i| args.get(i + 1))
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(12),
-            args.iter().position(|a| a == "--cache").and_then(|i| args.get(i + 1)).map(String::as_str),
+            WorldOptions {
+                record: flag(&args, "--record"),
+                view_distance: flag(&args, "--view-distance").and_then(|v| v.parse().ok()).unwrap_or(12),
+                cache: flag(&args, "--cache"),
+                facts: flag(&args, "--facts"),
+                walk: flag(&args, "--walk").and_then(|v| v.parse().ok()).unwrap_or(0),
+            },
         ),
         _ => {
             eprintln!(
@@ -51,6 +53,11 @@ fn main() -> Res<()> {
             std::process::exit(2);
         }
     }
+}
+
+/// The value after `--name` on the command line.
+fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
 
 fn status(address: &str) -> Res<()> {
@@ -114,32 +121,47 @@ fn connect(
 
 fn play(address: &str, who: &Identity, seconds: u64) -> Res<()> {
     let (mut c, registries) = connect(address, who, 12)?;
-    stay(&mut c, &registries, None, None, None, seconds)?;
+    let mut session = Session::new(registries, None);
+    stay(&mut c, &mut session, seconds, |_| Keys::default())?;
     Ok(())
 }
 
-fn world(
-    address: &str,
-    name: &str,
-    blocks: &str,
-    seconds: u64,
-    record: Option<&str>,
+/// Options for the `world` command.
+struct WorldOptions<'a> {
+    record: Option<&'a str>,
     view_distance: i8,
-    cache: Option<&str>,
-) -> Res<()> {
+    cache: Option<&'a str>,
+    facts: Option<&'a str>,
+    /// Walk forward for the first n ticks (physics test).
+    walk: u64,
+}
+
+fn world(address: &str, name: &str, blocks: &str, seconds: u64, o: WorldOptions) -> Res<()> {
     let table = BlockTable::from_blocks_json(&std::fs::read(blocks)?)?;
     println!("{} block states, {} bits", table.state_count(), table.global_bits());
-    let (mut c, registries) = connect(address, &Identity::Offline(name), view_distance)?;
-    let mut world: Option<World> = None;
-    let mut trace = None;
-    let recording = record.map(|_| &mut trace);
-    let cache = cache.map(|dir| (std::path::Path::new(dir), address));
-    stay(&mut c, &registries, Some((&table, &mut world)), recording, cache, seconds)?;
-    if let (Some(path), Some(trace)) = (record, &trace) {
+    let facts = match o.facts {
+        Some(path) => Some(BlockFacts::from_json(&std::fs::read(path)?, &table)?),
+        None => None,
+    };
+    let (mut c, registries) = connect(address, &Identity::Offline(name), o.view_distance)?;
+    let mut session = Session::new(registries, Some((&table, facts.as_ref())));
+    session.recording = o.record.is_some();
+    session.cache = o.cache.map(|dir| (std::path::PathBuf::from(dir), address.to_owned()));
+    let walk = o.walk;
+    let result = stay(&mut c, &mut session, seconds, |tick| Keys { forward: tick < walk, ..Keys::default() });
+    if let (Some(path), Some(trace)) = (o.record, &session.record) {
         let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
         trace.write(&mut file)?;
         println!("recorded {} packets to {path}", trace.packets.len());
     }
+    if let Some(p) = &session.player {
+        println!(
+            "player at ({:.3}, {:.3}, {:.3}), on ground: {}, velocity y {:.4}",
+            p.position.x, p.position.y, p.position.z, p.ground.on_ground, p.velocity.y
+        );
+    }
+    result?;
+    let world = session.world.take();
     let w = world.ok_or("the server never sent a login")?;
     let sections: usize = w.columns().map(|(_, col)| col.sections.len()).sum();
     let uniform = w

@@ -29,6 +29,12 @@ stays under the LGPL.
 `crates/horizon-client-render/src/auth.rs` (the session join), under the same
 license.
 
+`crates/sb-physics/src/input.rs`, `sprint.rs` and `sync.rs` are ported from
+Horizon's `horizon-client-input/src/input.rs`, `horizon-client/src/sprint.rs`
+and `horizon-client/src/player_sync.rs`; `player.rs` drives `horizon-world`'s
+movement modules the way Horizon's `horizon-client/src/motion.rs` does, under
+the same license.
+
 Horizon's third-party notices are reproduced in `THIRD_PARTY_NOTICES.md`.
 
 ### Local changes

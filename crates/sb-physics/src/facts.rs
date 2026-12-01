@@ -1,0 +1,216 @@
+//! Per-state block facts from the exporter's `block_facts.json`.
+
+use horizon_core::geometry::{Aabb, Vec3, VoxelShape};
+use sb_world::{BlockTable, StateId};
+
+pub const AIR: u8 = 1;
+pub const OCCLUDES: u8 = 2;
+pub const FLUID: u8 = 4;
+pub const SOLID_RENDER: u8 = 8;
+
+#[derive(serde::Deserialize)]
+struct Json {
+    format: u32,
+    version: String,
+    shapes: Vec<Vec<[f64; 6]>>,
+    attributes: Vec<(i32, String, f64, f64, f64, Option<f64>)>,
+    states: Vec<(usize, usize, u8, f32, f32, f32, f32)>,
+}
+
+/// One attribute from the registry.
+#[derive(Clone, Debug)]
+pub struct AttributeDef {
+    pub name: String,
+    pub default: f64,
+    pub min: f64,
+    pub max: f64,
+    /// The player's base value, when players have this attribute.
+    pub player_base: Option<f64>,
+}
+
+/// What movement and rendering need to know about one block state.
+#[derive(Clone, Copy, Debug)]
+pub struct StateFacts {
+    pub collision: u32,
+    pub outline: u32,
+    pub flags: u8,
+    pub friction: f32,
+    pub speed: f32,
+    pub jump: f32,
+    /// Block.getBounceRestitution (slime 1.0, beds 0.75).
+    pub bounce: f32,
+    /// Collision reaches outside its own block (fences, walls: 1.5 tall).
+    pub large_collision: bool,
+    pub climbable: bool,
+    pub fence: bool,
+    pub wall: bool,
+    pub fence_gate: bool,
+    pub water: bool,
+    pub bubble_column: bool,
+    pub scaffolding: bool,
+    pub moving_piston: bool,
+}
+
+pub struct BlockFacts {
+    pub version: String,
+    /// Boxes of every distinct shape, in block-local coordinates.
+    pub boxes: Vec<Vec<[f64; 6]>>,
+    shapes: Vec<VoxelShape>,
+    states: Vec<StateFacts>,
+    unknown: StateFacts,
+    /// Attribute registry, indexed by network id.
+    pub attributes: Vec<Option<AttributeDef>>,
+}
+
+/// Build a voxel shape from its boxes: the grid of every box edge, with the
+/// cells inside any box occupied.
+pub fn shape_from_boxes(boxes: &[[f64; 6]]) -> VoxelShape {
+    if boxes.is_empty() {
+        return VoxelShape::empty();
+    }
+    if boxes == [[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]] {
+        return VoxelShape::block();
+    }
+    if let [b] = boxes
+        && let Ok(s) = VoxelShape::from_box(Aabb::new(Vec3::new(b[0], b[1], b[2]), Vec3::new(b[3], b[4], b[5])))
+    {
+        return s;
+    }
+    let mut coords: [Vec<f64>; 3] = Default::default();
+    for b in boxes {
+        for axis in 0..3 {
+            coords[axis].push(b[axis]);
+            coords[axis].push(b[axis + 3]);
+        }
+    }
+    for c in &mut coords {
+        c.sort_by(f64::total_cmp);
+        c.dedup();
+    }
+    let sizes = [coords[0].len() - 1, coords[1].len() - 1, coords[2].len() - 1];
+    let mut occupied = vec![false; sizes[0] * sizes[1] * sizes[2]];
+    for x in 0..sizes[0] {
+        for y in 0..sizes[1] {
+            for z in 0..sizes[2] {
+                let center = [
+                    (coords[0][x] + coords[0][x + 1]) / 2.0,
+                    (coords[1][y] + coords[1][y + 1]) / 2.0,
+                    (coords[2][z] + coords[2][z + 1]) / 2.0,
+                ];
+                let inside = boxes.iter().any(|b| {
+                    (0..3).all(|a| center[a] > b[a] && center[a] < b[a + 3])
+                });
+                occupied[(x * sizes[1] + y) * sizes[2] + z] = inside;
+            }
+        }
+    }
+    VoxelShape::from_grid(coords, &occupied).unwrap_or_else(|_| VoxelShape::block())
+}
+
+impl BlockFacts {
+    /// Parse `block_facts.json`, checking it describes the same states as `table`.
+    pub fn from_json(bytes: &[u8], table: &BlockTable) -> Result<Self, String> {
+        let json: Json = serde_json::from_slice(bytes).map_err(|e| format!("block_facts.json: {e}"))?;
+        if json.format != 1 {
+            return Err(format!("block_facts.json format {} is not supported", json.format));
+        }
+        if json.states.len() != table.state_count() {
+            return Err(format!(
+                "block_facts.json has {} states but blocks.json has {}: made from different game versions",
+                json.states.len(),
+                table.state_count()
+            ));
+        }
+        let shapes: Vec<VoxelShape> = json.shapes.iter().map(|b| shape_from_boxes(b)).collect();
+        let mut states = Vec::with_capacity(json.states.len());
+        for (id, &(collision, outline, flags, friction, speed, jump, bounce)) in json.states.iter().enumerate() {
+            if collision >= shapes.len() || outline >= shapes.len() {
+                return Err(format!("block_facts.json: state {id} names a missing shape"));
+            }
+            let name = table.name(id as StateId).unwrap_or("").strip_prefix("minecraft:").unwrap_or("");
+            let large = json.shapes[collision]
+                .iter()
+                .any(|b| b.iter().take(3).any(|&v| v < 0.0) || b.iter().skip(3).any(|&v| v > 1.0));
+            states.push(StateFacts {
+                collision: collision as u32,
+                outline: outline as u32,
+                flags,
+                friction,
+                speed,
+                jump,
+                bounce,
+                large_collision: large,
+                climbable: matches!(
+                    name,
+                    "ladder" | "vine" | "scaffolding" | "weeping_vines" | "weeping_vines_plant"
+                        | "twisting_vines" | "twisting_vines_plant" | "cave_vines" | "cave_vines_plant"
+                ),
+                fence: name.ends_with("_fence"),
+                wall: name.ends_with("_wall"),
+                fence_gate: name.ends_with("_fence_gate"),
+                water: name == "water",
+                bubble_column: name == "bubble_column",
+                scaffolding: name == "scaffolding",
+                moving_piston: name == "moving_piston",
+            });
+        }
+        let unknown = StateFacts {
+            collision: 0,
+            outline: 0,
+            flags: 0,
+            friction: 0.6,
+            speed: 1.0,
+            jump: 1.0,
+            bounce: 0.0,
+            large_collision: false,
+            climbable: false,
+            fence: false,
+            wall: false,
+            fence_gate: false,
+            water: false,
+            bubble_column: false,
+            scaffolding: false,
+            moving_piston: false,
+        };
+        let mut attributes: Vec<Option<AttributeDef>> = Vec::new();
+        for (id, name, default, min, max, player_base) in json.attributes {
+            let Ok(i) = usize::try_from(id) else { continue };
+            if i >= 4096 {
+                continue;
+            }
+            if attributes.len() <= i {
+                attributes.resize(i + 1, None);
+            }
+            attributes[i] = Some(AttributeDef { name, default, min, max, player_base });
+        }
+        Ok(Self { version: json.version, boxes: json.shapes, shapes, states, unknown, attributes })
+    }
+
+    #[inline]
+    pub fn get(&self, state: StateId) -> &StateFacts {
+        self.states.get(usize::from(state)).unwrap_or(&self.unknown)
+    }
+
+    /// A state's collision shape, block-local.
+    #[inline]
+    pub fn collision_shape(&self, state: StateId) -> &VoxelShape {
+        &self.shapes[self.get(state).collision as usize]
+    }
+
+    pub fn outline_boxes(&self, state: StateId) -> &[[f64; 6]] {
+        &self.boxes[self.get(state).outline as usize]
+    }
+
+    pub fn collision_boxes(&self, state: StateId) -> &[[f64; 6]] {
+        &self.boxes[self.get(state).collision as usize]
+    }
+
+    /// An attribute's network id by name (`minecraft:movement_speed`).
+    pub fn attribute_id(&self, name: &str) -> Option<usize> {
+        self.attributes.iter().position(|a| a.as_ref().is_some_and(|a| a.name == name))
+    }
+
+    pub fn state_count(&self) -> usize {
+        self.states.len()
+    }
+}

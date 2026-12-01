@@ -14,7 +14,8 @@ during 2026.
 | Chunk wire format | Horizon (`horizon-protocol::chunk`) | Vendored |
 | World state, block table, traces | **Ours** (`sb-world`) | Compact section storage; record/replay sessions |
 | Meshing | **Ours** (`sb-mesh`) | Greedy, 8-byte quads, multi-threaded |
-| Movement physics | Horizon (to vendor) | Must stay tick-exact with vanilla |
+| Movement physics | `sb-physics`, on Horizon's `horizon-world` movement modules | Tick-exact on dry land; fluids, climbing details, effects not yet |
+| Block shapes and factors | `tools/exporter` (ours), run on the player's game files | See `docs/BLOCK_DATA.md` |
 | Microsoft login, session join | `sb-auth`, adapted from Horizon's launcher | Device-code flow; we never see the password |
 | Renderer | **Ours** (`sb-render`) | wgpu; vertex pulling, one multi-draw per frame |
 | UI, HUD, menus, entities, audio, assets | **Ours** | Original art and sound only |
@@ -75,5 +76,6 @@ Frame rates must be measured on real hardware: run the viewer.
    (in progress: world state, greedy mesher, renderer and a fly-around viewer
    done; next: block textures/our art, transparency, the live client window,
    and a busy-hub trace for the benchmark)
-4. Physics vendored and wired to input
+4. Physics and movement packets (dry land done: tested against the official
+   server with allow-flight off — falls, walks, lands, no corrections)
 5. SkyBlock UI layer

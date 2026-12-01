@@ -9,3 +9,5 @@ rust-version.workspace = true
 horizon-protocol = { path = "../horizon-protocol" }
 sb-auth = { path = "../sb-auth" }
 sb-world = { path = "../sb-world" }
+sb-physics = { path = "../sb-physics" }
+horizon-core = { path = "../horizon-core" }

@@ -6,6 +6,7 @@ members = [
     "crates/sb-world",
     "crates/sb-mesh",
     "crates/sb-render",
+    "crates/sb-physics",
     # Vendored from Horizon (https://github.com/horizon-rust/horizon), LGPL-3.0-or-later.
     # See NOTICE.md. Kept close to upstream so fixes can be pulled in.
     "crates/horizon-assets",

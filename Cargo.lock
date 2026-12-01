@@ -2239,8 +2239,10 @@ dependencies = [
 name = "sb-client"
 version = "0.1.0"
 dependencies = [
+ "horizon-core",
  "horizon-protocol",
  "sb-auth",
+ "sb-physics",
  "sb-world",
 ]
 
@@ -2249,6 +2251,18 @@ name = "sb-mesh"
 version = "0.1.0"
 dependencies = [
  "sb-world",
+]
+
+[[package]]
+name = "sb-physics"
+version = "0.1.0"
+dependencies = [
+ "horizon-core",
+ "horizon-protocol",
+ "horizon-world",
+ "sb-world",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
