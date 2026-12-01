@@ -359,8 +359,10 @@ impl Player {
         }
         p.jumping = keys.jump;
         let travel_input = Vec3::new(f64::from(modified[0]), 0.0, f64::from(modified[1]));
+        let old_position = sim.p.position;
         sim.jump_phase()?;
         sim.travel(travel_input)?;
+        sim.effects_from_blocks(old_position)?;
         sim.update_pose()?;
         // Player.tick: x and z stay inside the world.
         self.position.x = self.position.x.clamp(-2.9999999E7, 2.9999999E7);
@@ -496,6 +498,106 @@ impl Sim<'_> {
         } else {
             living_air::travel_in_air(self, &mut gate, input)
         }
+    }
+
+    /// Entity.applyEffectsFromBlocks for movement: stepping on slime, and
+    /// the blocks swept along this tick's moves that slow the player
+    /// (cobweb, sweet berry bush, powder snow), each once. Ported from
+    /// Horizon's `effects_from_blocks` and `block_contact::sweep_*`.
+    fn effects_from_blocks(&mut self, old_position: Vec3) -> Res<()> {
+        use horizon_core::geometry::Axis;
+        use horizon_world::entity_move::MovementRecord;
+        let mut moves: Vec<MovementRecord> = self.p.history.records().iter().copied().collect();
+        self.p.history.clear();
+        let position = self.p.position;
+        match moves.last() {
+            None => moves.push(MovementRecord { from: old_position, to: position, original: None }),
+            Some(last) if last.to.distance_squared(position) > f64::from(9.999_999_4e-11_f32) => {
+                moves.push(MovementRecord { from: last.to, to: position, original: None })
+            }
+            _ => {}
+        }
+        // Block.stepOn: a slime block slows a walker that is not sneaking.
+        if self.p.ground.on_ground && !self.p.shift_key_down {
+            let on = self.support(movement_support::LEGACY_SUPPORT_OFFSET)?;
+            if self.tags.get(self.state(on)).slime {
+                let dy = self.p.velocity.y.abs();
+                if dy < 0.1 {
+                    let scale = 0.4 + dy * 0.2;
+                    self.p.velocity.x *= scale;
+                    self.p.velocity.z *= scale;
+                }
+            }
+        }
+        let mut visited: Vec<BlockPos> = Vec::new();
+        let mut stuck: Option<Vec3> = None;
+        let feet_powder_snow = self.tags.get(self.state(self.block_position())).powder_snow;
+        let height = self.p.height();
+        let bounds_at = |at: Vec3| {
+            Aabb::new(Vec3::new(at.x - 0.3, at.y, at.z - 0.3), Vec3::new(at.x + 0.3, at.y + height, at.z + 0.3))
+                .deflate(Vec3::new(1.0e-5, 1.0e-5, 1.0e-5))
+        };
+        for m in moves {
+            // Long moves are split per axis in the order they were resolved.
+            let mut segments = Vec::new();
+            let delta = m.to.subtract(m.from);
+            match m.original {
+                Some(original) if delta.length_squared() > 0.0 => {
+                    let mut from = m.from;
+                    for axis in Axis::step_order(original) {
+                        let step = delta.component(axis);
+                        if step != 0.0 {
+                            let to = from.relative(
+                                match axis {
+                                    Axis::X => Direction::East,
+                                    Axis::Y => Direction::Up,
+                                    Axis::Z => Direction::South,
+                                },
+                                step,
+                            );
+                            segments.push((from, to));
+                            from = to;
+                        }
+                    }
+                }
+                _ => segments.push((m.from, m.to)),
+            }
+            if segments.is_empty() {
+                segments.push((m.to, m.to));
+            }
+            for (from, to) in segments {
+                let mut hits = Vec::new();
+                let _ = horizon_core::geometry::sweep_intersected_blocks(from, to, bounds_at(to), 1_000_000, |p, i| {
+                    if i >= 16 {
+                        return false;
+                    }
+                    hits.push(p);
+                    true
+                });
+                for p in hits {
+                    if visited.contains(&p) {
+                        continue;
+                    }
+                    visited.push(p);
+                    let t = self.tags.get(self.state(p));
+                    if t.cobweb {
+                        stuck = Some(Vec3::new(0.25, f64::from(0.05_f32), 0.25));
+                    } else if t.sweet_berry_bush {
+                        stuck = Some(Vec3::new(f64::from(0.8_f32), 0.75, f64::from(0.8_f32)));
+                    } else if t.powder_snow && feet_powder_snow {
+                        stuck = Some(Vec3::new(f64::from(0.9_f32), 1.5, f64::from(0.9_f32)));
+                    }
+                }
+            }
+        }
+        // Player.makeStuckInBlock: not while flying.
+        if let Some(m) = stuck
+            && !self.p.flying
+        {
+            self.p.fall_distance = 0.0;
+            self.p.stuck = m;
+        }
+        Ok(())
     }
 
     /// Player.updatePlayerPose: swimming, crouching or standing, whichever

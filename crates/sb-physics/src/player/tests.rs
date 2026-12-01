@@ -13,6 +13,7 @@ const STONE: i32 = 1;
 const SLAB: i32 = 2;
 const WATER: i32 = 3;
 const LADDER: i32 = 4;
+const COBWEB: i32 = 5;
 
 fn table() -> BlockTable {
     BlockTable::from_blocks_json(
@@ -21,7 +22,8 @@ fn table() -> BlockTable {
         "minecraft:stone": {"states": [{"default": true, "id": 1}]},
         "minecraft:stone_slab": {"states": [{"default": true, "id": 2}]},
         "minecraft:water": {"states": [{"default": true, "id": 3, "properties": {"level": "0"}}]},
-        "minecraft:ladder": {"states": [{"default": true, "id": 4, "properties": {"facing": "north"}}]}
+        "minecraft:ladder": {"states": [{"default": true, "id": 4, "properties": {"facing": "north"}}]},
+        "minecraft:cobweb": {"states": [{"default": true, "id": 5}]}
     }"#,
     )
     .unwrap()
@@ -43,7 +45,7 @@ fn facts(t: &BlockTable) -> BlockFacts {
           [31,"minecraft:sneaking_speed",0.3,0.0,1.0,0.3],
           [33,"minecraft:step_height",0.6,0.0,10.0,0.6]],
         "states":[[0,0,1,0.6,1.0,1.0,0.0,0],[1,1,10,0.6,1.0,1.0,0.0,63],[2,2,2,0.6,1.0,1.0,0.0,1],
-                  [0,0,4,0.6,1.0,1.0,0.0,0],[0,0,0,0.6,1.0,1.0,0.0,0]]}"#;
+                  [0,0,4,0.6,1.0,1.0,0.0,0],[0,0,0,0.6,1.0,1.0,0.0,0],[0,1,0,0.6,1.0,1.0,0.0,0]]}"#;
     BlockFacts::from_json(json.as_bytes(), t).unwrap()
 }
 
@@ -331,4 +333,31 @@ fn a_one_block_gap_makes_the_player_crawl() {
     p.tick(Keys::default(), &w, &f, &tg).unwrap();
     assert_eq!(p.pose, Pose::Swimming, "neither standing nor crouching fits");
     assert!(!p.crouching);
+}
+
+#[test]
+fn cobwebs_slow_the_player_to_a_crawl() {
+    let t = table();
+    let (f, tg) = (facts(&t), tags(&t));
+    let mut extra = Vec::new();
+    for x in 0..16 {
+        for y in 4..6 {
+            extra.push((x, y, 11, COBWEB));
+        }
+    }
+    let w = world(&extra);
+    let mut p = player_at(8.5, 4.0, 8.5);
+    p.ground.on_ground = true;
+    while p.position.z < 10.9 {
+        p.tick(FORWARD, &w, &f, &tg).unwrap();
+    }
+    // Inside the web: each move is a quarter as long.
+    let mut steps = Vec::new();
+    for _ in 0..10 {
+        let z = p.position.z;
+        p.tick(FORWARD, &w, &f, &tg).unwrap();
+        steps.push(p.position.z - z);
+    }
+    let last = *steps.last().unwrap();
+    assert!(last < 0.06 && last > 0.0, "{steps:?}");
 }

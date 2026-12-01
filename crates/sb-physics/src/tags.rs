@@ -40,6 +40,13 @@ pub struct StateTags {
     /// A ladder's facing.
     pub ladder: Option<Facing>,
     pub scaffolding: bool,
+    /// Blocks whose entityInside slows the player (cobweb, sweet berry bush,
+    /// powder snow) and the slime block underfoot.
+    pub cobweb: bool,
+    pub sweet_berry_bush: bool,
+    pub powder_snow: bool,
+    pub slime: bool,
+    pub air: bool,
 }
 
 pub struct BlockTags {
@@ -95,6 +102,11 @@ impl BlockTags {
                     open_trapdoor: if trapdoors[b] && table.prop(s, "open") == Some("true") { facing } else { None },
                     ladder: if name == "minecraft:ladder" { facing } else { None },
                     scaffolding: name == "minecraft:scaffolding",
+                    cobweb: name == "minecraft:cobweb",
+                    sweet_berry_bush: name == "minecraft:sweet_berry_bush",
+                    powder_snow: name == "minecraft:powder_snow",
+                    slime: name == "minecraft:slime_block",
+                    air: matches!(name, "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"),
                 }
             })
             .collect();

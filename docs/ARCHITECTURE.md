@@ -14,7 +14,7 @@ during 2026.
 | Chunk wire format | Horizon (`horizon-protocol::chunk`) | Vendored |
 | World state, block table, traces | **Ours** (`sb-world`) | Compact section storage; record/replay sessions |
 | Meshing | **Ours** (`sb-mesh`) | Greedy, 8-byte quads, multi-threaded |
-| Movement physics | `sb-physics`, on Horizon's `horizon-world` movement modules | Tick-exact on dry land; fluids, climbing details, effects not yet |
+| Movement physics | `sb-physics`, on Horizon's `horizon-world` movement modules | Walking, sprinting, sneaking, jumping, falling, stepping; water, lava and swimming; ladders and vines; crawling; jump boost, levitation, slow falling, dolphin's grace; cobwebs, berry bushes, powder snow, slime, soul sand, honey, ice |
 | Block shapes and factors | `tools/exporter` (ours), run on the player's game files | See `docs/BLOCK_DATA.md` |
 | Microsoft login, session join | `sb-auth`, adapted from Horizon's launcher | Device-code flow; we never see the password |
 | Renderer | **Ours** (`sb-render`) | wgpu; vertex pulling, one multi-draw per frame |
@@ -86,5 +86,10 @@ Frame rates must be measured on real hardware: run the viewer.
    water), entities (done: tracked and drawn as boxes, invisible ones
    hidden), SkyBlock UI (first version: menus as card grids with coloured
    names and lore tooltips, clicks; HUD with hotbar and chat; commands)
-7. Next: textures in our own art style, entity models, fluids and climbing
-   in physics, Hypixel island detection for the chunk cache
+7. Physics gaps (done: fluids and swimming, climbing, poses and crawling,
+   effects, slowing blocks; tested against the official server with
+   allow-flight off, positions matching and no corrections)
+8. Next: textures in our own art style, entity models, Hypixel island
+   detection for the chunk cache. Not modelled yet: elytra, riding,
+   riptide, bubble columns, honey wall sliding, scaffolding descent, the
+   world border, other entities' collision boxes (boats, shulkers)
