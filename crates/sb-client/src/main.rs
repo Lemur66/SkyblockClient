@@ -3,7 +3,7 @@
 //!     sb-client status <host[:port]>
 //!     sb-client join-offline <host[:port]> <name> [seconds]
 //!     sb-client join <host[:port]> [seconds]
-//!     sb-client world <host[:port]> <name> <blocks.json> [seconds] [--record file] [--view-distance n]
+//!     sb-client world <host[:port]> <name> <blocks.json> [seconds] [--record file] [--view-distance n] [--cache dir]
 //!
 //! `world` joins offline, keeps a copy of the loaded world, and reports what
 //! it holds. `blocks.json` comes from the vanilla data generator
@@ -40,6 +40,7 @@ fn main() -> Res<()> {
                 .and_then(|i| args.get(i + 1))
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(12),
+            args.iter().position(|a| a == "--cache").and_then(|i| args.get(i + 1)).map(String::as_str),
         ),
         _ => {
             eprintln!(
@@ -83,7 +84,7 @@ fn connect(
 
 fn play(address: &str, who: &Identity, seconds: u64) -> Res<()> {
     let (mut c, registries) = connect(address, who, 12)?;
-    stay(&mut c, &registries, None, None, seconds)?;
+    stay(&mut c, &registries, None, None, None, seconds)?;
     Ok(())
 }
 
@@ -94,6 +95,7 @@ fn world(
     seconds: u64,
     record: Option<&str>,
     view_distance: i8,
+    cache: Option<&str>,
 ) -> Res<()> {
     let table = BlockTable::from_blocks_json(&std::fs::read(blocks)?)?;
     println!("{} block states, {} bits", table.state_count(), table.global_bits());
@@ -101,7 +103,8 @@ fn world(
     let mut world: Option<World> = None;
     let mut trace = None;
     let recording = record.map(|_| &mut trace);
-    stay(&mut c, &registries, Some((&table, &mut world)), recording, seconds)?;
+    let cache = cache.map(|dir| (std::path::Path::new(dir), address));
+    stay(&mut c, &registries, Some((&table, &mut world)), recording, cache, seconds)?;
     if let (Some(path), Some(trace)) = (record, &trace) {
         let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
         trace.write(&mut file)?;
@@ -115,8 +118,10 @@ fn world(
         .filter(|s| matches!(s, sb_world::Blocks::Uniform(_)))
         .count();
     println!(
-        "world: {} columns, {sections} sections ({uniform} uniform), {} KiB of block storage, y from {}",
+        "world: {} columns ({} live, {} remembered), {sections} sections ({uniform} uniform), {} KiB of block storage, y from {}",
         w.column_count(),
+        w.live_count(),
+        w.column_count() - w.live_count(),
         w.heap_bytes() / 1024,
         w.min_y
     );

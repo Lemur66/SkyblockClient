@@ -10,6 +10,7 @@ description = "Client-side world state: block table, compact chunk storage, pack
 horizon-protocol = { path = "../horizon-protocol" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+flate2 = "1"
 
 [lints]
 workspace = true

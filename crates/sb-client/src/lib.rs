@@ -167,19 +167,41 @@ pub fn stay(
     registries: &Dynamic,
     mut world: Option<(&BlockTable, &mut Option<World>)>,
     mut record: Option<&mut Option<sb_world::trace::Trace>>,
+    cache: Option<(&std::path::Path, &str)>,
     seconds: u64,
 ) -> Res<PlayStats> {
     let lang = language();
     let biome_bits = ceil_log2(registries.len("minecraft:worldgen/biome"));
-    let new_level = |world: &mut Option<(&BlockTable, &mut Option<World>)>, dimension_type: i32| {
-        if let Some((table, w)) = world {
-            let d = registries.dimension(dimension_type);
-            **w = Some(World::new(d.min_y, d.height, table.global_bits(), biome_bits));
+    // Remembered chunks: one store per server and dimension.
+    let mut store: Option<sb_world::store::Store> = None;
+    let mut last_save = Instant::now();
+    let new_level = |world: &mut Option<(&BlockTable, &mut Option<World>)>,
+                         store: &mut Option<sb_world::store::Store>,
+                         dimension_type: i32,
+                         dimension: &str|
+     -> Res<()> {
+        let Some((table, w)) = world else { return Ok(()) };
+        if let (Some(old), Some(s)) = (w.as_mut(), store.as_ref()) {
+            s.save(old)?;
         }
+        let d = registries.dimension(dimension_type);
+        let mut fresh = World::new(d.min_y, d.height, table.global_bits(), biome_bits);
+        *store = None;
+        if let Some((root, server)) = cache {
+            fresh.remember = true;
+            let s = sb_world::store::Store::open(root, &format!("{server}/{dimension}"), table, d.min_y, d.height)?;
+            let loaded = s.load_into(&mut fresh)?;
+            println!("cache: {loaded} remembered columns for {dimension}");
+            *store = Some(s);
+        }
+        **w = Some(fresh);
+        Ok(())
     };
     c.reader.set_read_timeout(Some(Duration::from_millis(500)))?;
     let start = Instant::now();
     let mut stats = PlayStats::default();
+    // The player as the server last placed it: position, yaw, pitch.
+    let mut me = ([0.0f64; 3], 0.0f32, 0.0f32);
     while start.elapsed() < Duration::from_secs(seconds) {
         let (id, payload) = match c.recv() {
             Ok(p) => p,
@@ -200,7 +222,7 @@ pub fn stay(
         match &packet {
             play::Clientbound::Login(p) => {
                 println!("joined {} as entity {}", p.spawn.dimension, p.player_id);
-                new_level(&mut world, p.spawn.dimension_type);
+                new_level(&mut world, &mut store, p.spawn.dimension_type, &p.spawn.dimension)?;
                 if let Some(slot) = record.as_deref_mut()
                     && slot.is_none()
                 {
@@ -216,7 +238,35 @@ pub fn stay(
                 }
                 c.send(&play::Serverbound::PlayerLoaded(Empty).encode())?;
             }
-            play::Clientbound::Respawn(p) => new_level(&mut world, p.spawn.dimension_type),
+            play::Clientbound::Respawn(p) => {
+                new_level(&mut world, &mut store, p.spawn.dimension_type, &p.spawn.dimension)?
+            }
+            // ClientPacketListener.handleMovePlayer: apply the (possibly
+            // relative) position and look, then confirm the teleport with
+            // where it put us.
+            play::Clientbound::PlayerPosition(p) => {
+                use play::relative as rel;
+                let pick = |bit: i32, base: f64, v: f64| if p.relatives & bit != 0 { base + v } else { v };
+                me.0 = [
+                    pick(rel::X, me.0[0], p.position[0]),
+                    pick(rel::Y, me.0[1], p.position[1]),
+                    pick(rel::Z, me.0[2], p.position[2]),
+                ];
+                me.1 = if p.relatives & rel::Y_ROT != 0 { me.1 + p.yaw } else { p.yaw };
+                let base_pitch = if p.relatives & rel::X_ROT != 0 { me.2 } else { 0.0 };
+                me.2 = (base_pitch + p.pitch).clamp(-90.0, 90.0);
+                c.send(
+                    &play::Serverbound::AcceptTeleportation(play::AcceptTeleportation {
+                        id: p.teleport,
+                        x: me.0[0],
+                        y: me.0[1],
+                        z: me.0[2],
+                        yaw: me.1,
+                        pitch: me.2,
+                    })
+                    .encode(),
+                )?;
+            }
             play::Clientbound::KeepAlive(p) => {
                 c.send(&play::Serverbound::KeepAlive(cfg::KeepAlive { id: p.id }).encode())?
             }
@@ -240,7 +290,17 @@ pub fn stay(
         }
         if let Some((_, Some(w))) = &mut world {
             w.apply(&packet)?;
+            if let Some(s) = &store
+                && last_save.elapsed() >= Duration::from_secs(10)
+            {
+                s.save(w)?;
+                last_save = Instant::now();
+            }
         }
+    }
+    if let (Some((_, Some(w))), Some(s)) = (&mut world, &store) {
+        let saved = s.save(w)?;
+        println!("cache: saved {saved} columns");
     }
     println!(
         "stayed connected {seconds}s: {} packets, {} chunks, {} decode errors",

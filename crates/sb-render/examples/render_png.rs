@@ -1,7 +1,7 @@
 //! Render a recorded session's world to a PNG, headless.
 //!
 //!     cargo run --profile fast -p sb-render --example render_png -- \
-//!         <blocks.json> <trace> <out.png> [x y z yaw_deg pitch_deg]
+//!         <blocks.json> <trace or cache folder> <out.png> [x y z yaw_deg pitch_deg]
 //!
 //! Without a position the camera starts above the middle of the loaded area.
 use glam::{DVec3, IVec3};
@@ -16,9 +16,19 @@ const H: u32 = 900;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let table = BlockTable::from_blocks_json(&std::fs::read(&args[1])?)?;
-    let trace = Trace::read(&mut std::io::BufReader::new(std::fs::File::open(&args[2])?))?;
     let out_path = &args[3];
-    let (world, _) = trace.replay()?;
+    // A recorded session, or a remembered-chunk cache folder (with meta.json).
+    let source = std::path::Path::new(&args[2]);
+    let world = if source.join("meta.json").exists() {
+        let (store, min_y, height) = sb_world::store::Store::open_existing(source, &table)?;
+        let mut world = sb_world::World::new(min_y, height, table.global_bits(), 0);
+        let n = store.load_into(&mut world)?;
+        println!("loaded {n} remembered columns from {}", source.display());
+        world
+    } else {
+        let trace = Trace::read(&mut std::io::BufReader::new(std::fs::File::open(source)?))?;
+        trace.replay()?.0
+    };
     let shapes = Shapes::new(&table);
     let t = Instant::now();
     let meshes = sb_mesh::mesh_all(&world, &shapes, std::thread::available_parallelism()?.get());
@@ -73,7 +83,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         pitch: camera_pos.2,
         fov_y: 70f32.to_radians(),
         aspect: W as f32 / H as f32,
-        fog: 12.0 * 16.0,
+        fog: std::env::var("FOG_CHUNKS").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(12.0) * 16.0,
     };
     println!("camera at {:.0?} yaw {:.0} pitch {:.0}", camera.pos, camera.yaw.to_degrees(), camera.pitch.to_degrees());
 

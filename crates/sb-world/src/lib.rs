@@ -9,6 +9,7 @@
 
 pub mod blocks;
 pub mod section;
+pub mod store;
 pub mod trace;
 pub mod world;
 

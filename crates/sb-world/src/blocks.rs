@@ -151,6 +151,25 @@ impl BlockTable {
             .map(|&(_, v)| &*self.strings[usize::from(v)])
     }
 
+    /// Identifies this exact table: changes whenever any state ID would
+    /// mean something else (a new Minecraft version). FNV-1a over every
+    /// block's name and state range.
+    pub fn fingerprint(&self) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mut eat = |bytes: &[u8]| {
+            for &b in bytes {
+                h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
+            }
+        };
+        eat(&(self.state_count() as u64).to_le_bytes());
+        for b in &self.blocks {
+            eat(b.name.as_bytes());
+            eat(&b.first.to_le_bytes());
+            eat(&b.last.to_le_bytes());
+        }
+        h
+    }
+
     /// Air, cave air and void air.
     pub fn is_air(&self, state: StateId) -> bool {
         matches!(
