@@ -17,6 +17,12 @@ pub struct SectionKey {
 
 pub struct Column {
     pub sections: Box<[Blocks]>,
+    /// Sent by the server and still loaded there. A column that is not live
+    /// is remembered: kept (or read back from disk) after the server
+    /// unloaded it, for drawing only.
+    pub live: bool,
+    /// Changed since it was last saved.
+    pub unsaved: bool,
 }
 
 /// The client's copy of the level it is in.
@@ -30,8 +36,10 @@ pub struct World {
     columns: HashMap<(i32, i32), Column>,
     /// Sections whose meshes need rebuilding (changed, or a neighbour changed).
     dirty: HashSet<SectionKey>,
-    /// Columns unloaded since the last [`World::take_unloaded`].
+    /// Columns dropped from memory since the last [`World::take_unloaded`].
     unloaded: Vec<(i32, i32)>,
+    /// Keep columns the server unloads, as remembered columns.
+    pub remember: bool,
 }
 
 impl World {
@@ -46,6 +54,7 @@ impl World {
             columns: HashMap::new(),
             dirty: HashSet::new(),
             unloaded: Vec::new(),
+            remember: false,
         }
     }
 
@@ -62,6 +71,46 @@ impl World {
         self.columns.len()
     }
 
+    /// Columns the server has loaded right now.
+    pub fn live_count(&self) -> usize {
+        self.columns.values().filter(|c| c.live).count()
+    }
+
+    /// Whether the server has this column loaded. Gameplay (movement,
+    /// collision, interaction) must only use live columns.
+    pub fn is_live(&self, x: i32, z: i32) -> bool {
+        self.columns.get(&(x, z)).is_some_and(|c| c.live)
+    }
+
+    /// Add a remembered column (e.g. from disk). Ignored where a column is
+    /// already present: what the server sent always wins.
+    pub fn remember_column(&mut self, x: i32, z: i32, sections: Box<[Blocks]>) -> bool {
+        if sections.len() != self.section_count || self.columns.contains_key(&(x, z)) {
+            return false;
+        }
+        self.columns.insert((x, z), Column { sections, live: false, unsaved: false });
+        for sy in 0..self.section_count as i32 {
+            self.mark(SectionKey { x, sy, z });
+            for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                self.mark(SectionKey { x: x + dx, sy, z: z + dz });
+            }
+        }
+        true
+    }
+
+    /// Columns changed since they were last saved; clears the flag.
+    pub fn take_unsaved(&mut self) -> Vec<(i32, i32)> {
+        let mut out = Vec::new();
+        for (&k, c) in &mut self.columns {
+            if c.unsaved {
+                c.unsaved = false;
+                out.push(k);
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
     pub fn column(&self, x: i32, z: i32) -> Option<&Column> {
         self.columns.get(&(x, z))
     }
@@ -75,8 +124,17 @@ impl World {
         c.sections.get(usize::try_from(key.sy).ok()?)
     }
 
-    /// The block at a world position; `None` where nothing is loaded.
+    /// The block at a world position in a live column; `None` where the
+    /// server has nothing loaded. Use this for anything gameplay-related.
     pub fn block(&self, x: i32, y: i32, z: i32) -> Option<StateId> {
+        if !self.is_live(x >> 4, z >> 4) {
+            return None;
+        }
+        self.block_any(x, y, z)
+    }
+
+    /// The block at a world position, live or remembered (for drawing).
+    pub fn block_any(&self, x: i32, y: i32, z: i32) -> Option<StateId> {
         let (key, i) = self.locate(x, y, z)?;
         Some(self.section(key)?.get(i))
     }
@@ -155,7 +213,14 @@ impl World {
             .sections(self.section_count, self.global_bits, self.biome_bits)
             .map_err(|e| format!("chunk {} {}: {e}", p.x, p.z))?;
         let sections: Box<[Blocks]> = sections.iter().map(|s| Blocks::from_wire(&s.states)).collect();
-        self.columns.insert((p.x, p.z), Column { sections });
+        // A live column that matches what we remembered changes no mesh.
+        if let Some(old) = self.columns.get_mut(&(p.x, p.z))
+            && old.sections == sections
+        {
+            old.live = true;
+            return Ok(());
+        }
+        self.columns.insert((p.x, p.z), Column { sections, live: true, unsaved: true });
         // This column, and the facing sections of its four neighbours.
         for sy in 0..self.section_count as i32 {
             self.mark(SectionKey { x: p.x, sy, z: p.z });
@@ -167,6 +232,12 @@ impl World {
     }
 
     fn unload(&mut self, x: i32, z: i32) {
+        if self.remember {
+            if let Some(c) = self.columns.get_mut(&(x, z)) {
+                c.live = false;
+            }
+            return;
+        }
         if self.columns.remove(&(x, z)).is_some() {
             self.unloaded.push((x, z));
             for sy in 0..self.section_count as i32 {
@@ -183,6 +254,7 @@ impl World {
         let section = &mut column.sections[key.sy as usize];
         if section.get(i) != state {
             section.set(i, state);
+            column.unsaved = true;
             self.mark_block(key, i);
         }
     }
@@ -205,6 +277,7 @@ impl World {
             })
             .collect();
         column.sections[sy as usize].set_many(decoded.iter().copied());
+        column.unsaved = true;
         for (i, _) in decoded {
             self.mark_block(key, i);
         }
@@ -328,6 +401,46 @@ mod tests {
         assert_eq!(w.block(3, -55, 4), Some(42));
         assert_eq!(w.block(0, -64, 0), Some(43));
         assert_eq!(w.block(1, -64, 0), Some(1));
+    }
+
+    #[test]
+    fn remembered_columns_are_drawn_but_not_used_for_gameplay() {
+        let mut w = world();
+        w.remember = true;
+        w.apply(&play::Clientbound::LevelChunkWithLight(column_packet(0, 0, 1, 4))).unwrap();
+        assert_eq!((w.live_count(), w.block(0, -64, 0)), (1, Some(1)));
+        w.take_dirty();
+        w.apply(&play::Clientbound::ForgetLevelChunk(play::ForgetLevelChunk { pos: [0, 0] })).unwrap();
+        // Still there to draw, but not live: gameplay sees nothing.
+        assert_eq!((w.column_count(), w.live_count()), (1, 0));
+        assert_eq!(w.block(0, -64, 0), None);
+        assert_eq!(w.block_any(0, -64, 0), Some(1));
+        assert!(w.take_unloaded().is_empty() && w.take_dirty().is_empty(), "no mesh changes");
+        // The server sends it again, unchanged: live again, still no mesh changes.
+        w.apply(&play::Clientbound::LevelChunkWithLight(column_packet(0, 0, 1, 4))).unwrap();
+        assert_eq!(w.live_count(), 1);
+        assert!(w.take_dirty().is_empty());
+        // Sent again with different blocks: replaced and re-meshed.
+        w.apply(&play::Clientbound::LevelChunkWithLight(column_packet(0, 0, 2, 4))).unwrap();
+        assert_eq!(w.block(0, -64, 0), Some(2));
+        assert!(!w.take_dirty().is_empty());
+    }
+
+    #[test]
+    fn disk_columns_never_replace_server_columns() {
+        let mut w = world();
+        w.apply(&play::Clientbound::LevelChunkWithLight(column_packet(0, 0, 1, 4))).unwrap();
+        let stale: Box<[Blocks]> = vec![Blocks::Uniform(9); 4].into();
+        assert!(!w.remember_column(0, 0, stale.clone()));
+        assert_eq!(w.block(0, -64, 0), Some(1));
+        assert!(w.remember_column(1, 0, stale.clone()));
+        assert!(!w.is_live(1, 0));
+        assert_eq!(w.block_any(16, -64, 0), Some(9));
+        // Wrong height for this dimension: refused.
+        assert!(!w.remember_column(2, 0, vec![Blocks::Uniform(9); 3].into()));
+        // Saving: the server column is unsaved; the remembered one is not.
+        assert_eq!(w.take_unsaved(), vec![(0, 0)]);
+        assert!(w.take_unsaved().is_empty());
     }
 
     #[test]
